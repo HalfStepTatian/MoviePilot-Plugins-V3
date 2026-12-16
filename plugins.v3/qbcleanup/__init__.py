@@ -32,7 +32,20 @@ class Settings(BaseModel, frozen=True):
     telegram: bool = Field(False, strict=True)
 
 
+class RunRequest(BaseModel):
+    downloader: str
+    mode: str
+    minutes: int
+
+    @classmethod
+    def from_settings(cls, cfg):
+        return cls(
+            downloader=cfg.downloader, mode="transfer" if cfg.after_transfer else cfg.mode, minutes=cfg.minutes
+        )
+
+
 class Report(BaseModel):
+    manual: bool = False
     when: str
     downloader: str
     mode: str
@@ -162,7 +175,7 @@ class QbCleanup(_PluginBase):
     plugin_name = "自用qb删种"
     plugin_desc = "按添加时长清理已完成的 qBittorrent 任务，支持预览和 Telegram 通知。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.2.1"
+    plugin_version = "1.2.2"
     plugin_author = "HalfStepTatian"
     author_url = "https://github.com/HalfStepTatian"
     plugin_config_prefix = "qbcleanup_"
@@ -173,6 +186,7 @@ class QbCleanup(_PluginBase):
         super().__init__()
         self._lock = Lock()
         self._queue_lock = Lock()
+        self._manual_lock = Lock()
         self._pending = {}
         self._settings = Settings()
         self._warning = ""
@@ -270,7 +284,7 @@ class QbCleanup(_PluginBase):
         else:
             logger.info(f"整理联动 {key[:8]}：MP 整理成功，60 秒后检查做种状态。")
 
-    def finish_transfer(self, key, token):
+    def finish_transfer(self, key, token, manual=False):
         with self._lock:
             with self._queue_lock:
                 pending = self._pending.get(key)
@@ -281,6 +295,7 @@ class QbCleanup(_PluginBase):
                 when=datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"),
                 downloader=cfg.downloader,
                 mode="transfer",
+                manual=manual,
                 minutes=0,
             )
             try:
@@ -323,8 +338,18 @@ class QbCleanup(_PluginBase):
             logger.info(f"整理联动 {key[:8]}：{report.error or report.summary()}")
             self._record(report, notify=cfg.telegram and cfg is self._settings)
 
+            return report
+
     def get_api(self):
         return [
+            {
+                "path": "/run_once",
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "按已保存的规则立即运行一次",
+                "endpoint": self.run_once,
+                "response_model": Report,
+            },
             {
                 "path": "/preview",
                 "methods": ["GET"],
@@ -349,16 +374,58 @@ class QbCleanup(_PluginBase):
     def record_preview(self) -> Report:
         return self._execute(preview=True, record=True)
 
+    def run_once(self, request: RunRequest) -> Report:
+        cfg = self._settings
+        report = Report(
+            when=datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"),
+            manual=True,
+            downloader=cfg.downloader,
+            mode="transfer" if cfg.after_transfer else cfg.mode,
+            minutes=cfg.minutes,
+        )
+        if not self._manual_lock.acquire(blocking=False):
+            report.error = "手动任务正在运行，请勿重复提交。"
+            logger.warning(report.error)
+            return report
+        try:
+            if not cfg.downloader or request != RunRequest.from_settings(cfg):
+                report.error = "下载器或清理规则已变更，请重新打开数据页确认。"
+            elif not cfg.after_transfer:
+                return self._execute(preview=False, record=True, manual_cfg=cfg)
+            else:
+                with self._queue_lock:
+                    now = time.monotonic_ns()
+                    due = [
+                        (key, token) for key, (token, _) in self._pending.items() if now - token >= 60_000_000_000
+                    ]
+                    waiting = len(self._pending) - len(due)
+                logger.info(f"立即运行一次 · 整理联动 · 到期 {len(due)} · 等待 {waiting}")
+                last = None
+                for key, token in due:
+                    if cfg is not self._settings:
+                        break
+                    last = self.finish_transfer(key, token, manual=True) or last
+                if last:
+                    return last
+                report.details = [f"没有已到期的整理任务，仍在等待 60 秒的任务有 {waiting} 个。"]
+            logger.info(report.error or report.details[0])
+            with self._lock:
+                self._record(report, notify=False)
+            return report
+        finally:
+            self._manual_lock.release()
+
     def run(self):
         if self.get_state() and not self._settings.after_transfer:
             self._execute(preview=False, record=True)
 
-    def _execute(self, *, preview, record):
-        settings = self._settings
+    def _execute(self, *, preview, record, manual_cfg=None):
+        settings = manual_cfg or self._settings
         report = Report(
             when=datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"),
             downloader=settings.downloader,
             minutes=settings.minutes,
+            manual=manual_cfg is not None,
             mode="preview" if preview else settings.mode,
         )
         if not self._lock.acquire(blocking=False):
@@ -367,11 +434,11 @@ class QbCleanup(_PluginBase):
             return report
         try:
             try:
-                if not settings.downloader or (not preview and not settings.enabled):
+                if not settings.downloader or (not preview and manual_cfg is None and not settings.enabled):
                     raise CleanupError(self._warning or "请先选择下载器。")
                 if settings.after_transfer and not preview:
                     raise CleanupError("整理联动已接管，跳过定时清理。")
-                source = "手动预览" if preview else "定时服务"
+                source = "手动预览" if preview else "立即运行一次" if manual_cfg else "定时服务"
                 logger.info(f"{source}开始 · {MODES[report.mode]} · 保留 {settings.minutes} 分钟")
                 scan(settings, report, lambda: settings is self._settings)
             except CleanupError as error:
@@ -483,7 +550,11 @@ STYLE = """
 .qbc .notice {margin-top:14px; border-radius:12px; padding:12px 15px; font-size:13px; background:var(--tint)}
 .qbc .danger {background:rgba(241,88,69,.11); border-inline-start:3px solid #ec614e}
 .qbc .titlebar {justify-content:space-between; flex-wrap:wrap; margin-bottom:16px}
-.qbc .titlebar .intro {margin:0}
+.qbc .titlebar .intro {margin:0; flex:1 1 300px}
+.qbc details.runonce {border:0;max-width:100%}
+.qbc .runonce summary {background:#7442d6;color:white;border-radius:9px;padding:9px 16px;font-size:14px;gap:6px;font-weight:600;width:fit-content}
+.qbc .runonce[open] {flex:1 0 100%}
+.qbc .runonce .notice {margin:10px 0}
 .qbc .metrics {display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-bottom:18px}
 .qbc .metric {padding:17px; gap:14px}
 .qbc .metric .v-icon {background:var(--tint); width:40px; height:40px; border-radius:12px}
@@ -773,7 +844,42 @@ def history_view(cfg, warning, reports, plugin_id):
             **{"prepend-icon": "mdi-eye-outline"},
         )
         button["events"] = {"click": {"api": f"plugin/{plugin_id}/preview", "method": "post"}}
+        button["props"]["variant"] = "tonal"
         controls.append(button)
+        run = node(
+            "VBtn",
+            text="立即运行一次" if not cfg.after_transfer and cfg.mode == "preview" else "确认执行",
+            color="#7442d6" if not cfg.after_transfer and cfg.mode == "preview" else "error",
+            variant="flat",
+            rounded="lg",
+            **{"prepend-icon": "mdi-play"},
+        )
+        run["events"] = {
+            "click": {
+                "api": f"plugin/{plugin_id}/run_once",
+                "method": "post",
+                "params": RunRequest.from_settings(cfg).model_dump(),
+            }
+        }
+        if cfg.after_transfer or cfg.mode != "preview":
+            scope = (
+                "只处理已收到 MP 整理成功事件且已等满 60 秒的做种任务，删除任务和下载文件。失败、未完成或仍在等待的任务会跳过。"
+                if cfg.after_transfer
+                else f"处理已完成且添加满 {cfg.minutes} 分钟的任务，{MODES[cfg.mode]}。本次按时长筛选，不检查整理结果。"
+            )
+            controls.append(
+                node(
+                    "details",
+                    "runonce",
+                    node("summary", "", icon("play", 19), node("span", "", text="立即运行一次")),
+                    node("div", "notice danger", text=f"{cfg.downloader} · {scope}"),
+                    run,
+                )
+            )
+        else:
+            controls.append(run)
+    else:
+        controls.append(node("VBtn", text="立即运行一次", disabled=True, variant="tonal"))
     content = [node("div", "titlebar", *controls)]
     if warning:
         content.append(node("div", "notice danger", text=warning))
@@ -819,7 +925,11 @@ def history_view(cfg, warning, reports, plugin_id):
                 node(
                     "summary",
                     "",
-                    node("span", "badge", text=MODES.get(report.mode, report.mode)),
+                    node(
+                        "span",
+                        "badge",
+                        text=("手动 · " if report.manual else "") + MODES.get(report.mode, report.mode),
+                    ),
                     label(report.when, f"{report.downloader} · {report.timing()}"),
                     node("span", "runinfo", text=report.summary()),
                     icon("chevron-down", 18, "chevron"),
