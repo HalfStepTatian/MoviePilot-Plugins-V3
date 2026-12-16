@@ -1,0 +1,15 @@
+{
+  "QbCleanup": {
+    "name": "自用qb删种",
+    "description": "管理 qBittorrent 种子清理任务。",
+    "labels": "下载器",
+    "version": "0.1.0",
+    "icon": "Moviepilot_A.png",
+    "author": "HalfStepTatian",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v0.1.0": "搭建 V3 插件框架，提供配置开关和状态页。"
+    }
+  }
+}
