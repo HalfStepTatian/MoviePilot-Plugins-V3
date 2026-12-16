@@ -62,6 +62,7 @@ class Report(BaseModel):
     submitted: int = 0
     removed: int = 0
     skipped: str = ""
+    space_id: str = ""
     free_before: int | None = None
     free_after: int | None = None
     disks: list[str] = Field(default_factory=list)
@@ -173,6 +174,9 @@ def seeding_task(rows, key):
     return row
 
 
+SPACE_DELAYS = (5, 10, 15)
+
+
 def qb_free(client):
     try:
         value = client.qbc.sync_maindata(rid=0)["server_state"]["free_space_on_disk"]
@@ -277,7 +281,7 @@ def delete_batch(service, report, targets, active):
             ids.append(key)
     if not ids:
         return
-    before = qb_free(client) if with_files else None
+    before = qb_free(client) if with_files and not report.disks else report.free_before
     if not active():
         raise CleanupError("配置或整理事件已变更，取消本批删除。")
     try:
@@ -303,12 +307,13 @@ def delete_batch(service, report, targets, active):
                 report.details.append(line)
     finally:
         if with_files:
-            if not report.disks:
-                report.free_before = before
-            report.free_after = qb_free(client)
-            line = space_report(before, report.free_after)
-            report.disks.append(line)
-            logger.info(line)
+            report.free_before = before
+            if report.removed:
+                report.disks = [f"qB 默认下载盘 · 删除前 {disk_size(before)} · 正在刷新剩余空间"]
+            else:
+                report.free_after = qb_free(client)
+                report.disks = [space_report(before, report.free_after)]
+                logger.info(report.disks[0])
 
 
 def check_shared_path(row, rows):
@@ -352,7 +357,7 @@ class QbCleanup(_PluginBase):
     plugin_name = "自用qb删种"
     plugin_desc = "整理成功后延迟清理 qB 任务和下载文件，通过 qB API 读取磁盘空间并通过 MP 通知。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.4.2"
+    plugin_version = "1.4.3"
     plugin_author = "HalfStepTatian"
     author_url = "https://github.com/HalfStepTatian"
     plugin_config_prefix = "qbcleanup_"
@@ -366,6 +371,7 @@ class QbCleanup(_PluginBase):
         self._manual_lock = Lock()
         self._pending = {}
         self._blocked = set()
+        self._space_jobs = {}
         self._settings = Settings()
         self._warning = ""
 
@@ -407,6 +413,9 @@ class QbCleanup(_PluginBase):
             self._settings = Settings()
             pending, self._pending = self._pending, {}
             self._blocked.clear()
+            jobs, self._space_jobs = self._space_jobs, {}
+        for uid, (step, _, _, _) in jobs.items():
+            self._cancel_space(uid, step)
         for key, (token, _) in pending.items():
             self._cancel_transfer(key, token)
 
@@ -791,23 +800,120 @@ class QbCleanup(_PluginBase):
                 self.save_data("removed_totals", totals)
             except Exception:
                 logger.warning("本次已移除任务数未能计入累计统计。")
+        queued = False
+        if report.removed and report.mode in {"files", "transfer"}:
+            report.space_id = str(time.monotonic_ns())
+            queued = self._schedule_space(report.model_copy(deep=True), notify, 0, self._settings)
+            if not queued:
+                report.free_after = self._read_space(report.downloader)
+                report.disks = [space_report(report.free_before, report.free_after) + " · 即时读数"]
+                logger.warning("延迟刷新未启动，使用即时读数。")
         try:
             history = self.get_data("runs") or []
             self.save_data("runs", [report.model_dump(), *history[:9]])
         except Exception:
             logger.error("自用qb删种：保存运行记录失败。")
-        if notify:
+        if notify and not queued:
+            self._notify(report)
+
+    def _cancel_space(self, uid, step):
+        try:
+            scheduler.remove_plugin_once_job(self.__class__.__name__, f"space_{uid}_{step}")
+        except Exception:
+            logger.debug("空间刷新任务已失效。")
+
+    @staticmethod
+    def _read_space(downloader):
+        try:
+            service = DownloaderHelper().get_service(name=downloader, type_filter="qbittorrent")
+            return qb_free(service.instance)
+        except Exception:
+            return None
+
+    def _schedule_space(self, report, notify, step, cfg):
+        uid = report.space_id
+        with self._queue_lock:
+            if cfg is not self._settings or cfg.downloader != report.downloader:
+                return False
+            self._space_jobs[uid] = (step, report, notify, cfg)
+        try:
+            ok = scheduler.add_plugin_once_job(
+                self.__class__.__name__,
+                f"space_{uid}_{step}",
+                self.refresh_space,
+                name="自用qb删种 · 刷新剩余空间",
+                delay_seconds=SPACE_DELAYS[step],
+                func_kwargs={"uid": uid, "step": step},
+            )
+        except Exception:
+            ok = False
+        with self._queue_lock:
+            if cfg is self._settings and ok:
+                if step == 0:
+                    logger.info(
+                        f"【空间刷新】删除前 {disk_size(report.free_before)} · 预计在删除后 5、15、30 秒查询 qB。"
+                    )
+                return True
+            self._space_jobs.pop(uid, None)
+        if ok:
+            self._cancel_space(uid, step)
+        return False
+
+    def refresh_space(self, uid, step):
+        with self._queue_lock:
+            job = self._space_jobs.get(uid)
+            if not job or job[0] != step:
+                return
+            _, report, notify, cfg = self._space_jobs.pop(uid)
+        latest = self._read_space(report.downloader)
+        stable = (
+            latest is not None
+            and report.free_before is not None
+            and latest > report.free_before
+            and report.free_after == latest
+        )
+        report.free_after = latest
+        logger.info(f"【空间刷新】第 {step + 1} 次 · qB 默认盘剩余 {disk_size(latest)}")
+        if not stable and step + 1 < len(SPACE_DELAYS) and self._schedule_space(report, notify, step + 1, cfg):
+            return
+        report.disks = [space_report(report.free_before, latest)]
+        logger.info(report.disks[0])
+        with self._lock:
+            if cfg is not self._settings:
+                return
             try:
-                title, text = notification(self.plugin_name, report)
-                self.post_message(mtype=MessageType.Plugin, title=title, text=text)
-            except Exception as exc:
-                logger.warning(f"自用qb删种：MP 通知失败（{type(exc).__name__}）。")
+                history = self.get_data("runs") or []
+                for entry in history:
+                    if entry.get("space_id") == uid:
+                        entry.update(free_after=latest, disks=report.disks)
+                        self.save_data("runs", history)
+                        break
+            except Exception:
+                logger.warning("无法更新运行记录中的空间读数。")
+        if notify and cfg is self._settings:
+            self._notify(report)
+
+    def _notify(self, report):
+        try:
+            title, text = notification(self.plugin_name, report)
+            self.post_message(mtype=MessageType.Plugin, title=title, text=text)
+        except Exception as exc:
+            logger.warning(f"自用qb删种：MP 通知失败（{type(exc).__name__}）。")
 
     def _history(self):
         reports = []
+        with self._queue_lock:
+            pending_space = set(self._space_jobs)
         for entry in self.get_data("runs") or []:
             try:
-                reports.append(Report.model_validate(entry))
+                item = Report.model_validate(entry)
+                if (
+                    item.space_id
+                    and item.space_id not in pending_space
+                    and any("正在刷新" in line for line in item.disks)
+                ):
+                    item.disks = [space_report(item.free_before, None)]
+                reports.append(item)
             except ValidationError:
                 continue
         return reports
@@ -1162,7 +1268,7 @@ def settings_view(names, latest, version):
             heading("send-outline", "MP 通知"),
             setting(
                 "发送运行报告",
-                "显示本次删种数、当前任务和状态、默认盘剩余空间。详细记录见数据页。",
+                "删除后约 5、15、30 秒刷新 qB 空间，读数稳定后提前发送一次汇总。",
                 "VSwitch",
                 "telegram",
             ),
