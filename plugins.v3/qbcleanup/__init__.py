@@ -3,21 +3,29 @@
 import re
 import time
 from datetime import datetime
+from pathlib import Path
 from threading import Lock
 from typing import Literal
 
-from app.schemas.types import MessageType, NotificationChannel
+from app.chain.storage import StorageChain
+from app.db.oper.transferhistory import TransferHistoryOper
+from app.schemas.transfer import TransferInfo
+from app.schemas.types import EventType, MessageType, NotificationChannel
+from app.sdk import scheduler
+from app.sdk.config import settings
+from app.sdk.events import eventmanager
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 from app.sdk.services import DownloaderHelper
 from pydantic import BaseModel, Field, ValidationError
 
-MODES = {"preview": "仅预览", "task": "仅删除任务", "files": "删除任务和下载文件"}
+MODES = {"preview": "仅预览", "task": "仅删除任务", "files": "删除任务和下载文件", "transfer": "整理后删种及文件"}
 COMPLETE = {"uploading", "stalledUP", "forcedUP", "queuedUP", "pausedUP", "stoppedUP"}
 HASH = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
 
 
 class Settings(BaseModel, frozen=True):
+    after_transfer: bool = Field(False, strict=True)
     enabled: bool = Field(False, strict=True)
     downloader: str = ""
     minutes: int = Field(60, ge=1, le=525600)
@@ -37,6 +45,9 @@ class Report(BaseModel):
     removed: int = 0
     error: str = ""
     details: list[str] = Field(default_factory=list)
+
+    def timing(self):
+        return "整理后 60 秒" if self.mode == "transfer" else f"当时保留 {self.minutes} 分钟"
 
     def summary(self):
         counts = f"扫描 {self.total} · 命中 {self.matched}"
@@ -104,7 +115,9 @@ def scan(settings, report, active):
             raise CleanupError("复查完成状态失败，已停止后续批次。")
         latest = candidates(fresh, settings.minutes, int(time.time()))
         ids = [key for key in batch if key in latest and latest[key]["added_on"] == targets[key]["added_on"]]
-        logger.info(f"第 {offset // 40 + 1} 批复查：候选 {len(batch)}，通过 {len(ids)}，跳过 {len(batch) - len(ids)}。")
+        logger.info(
+            f"第 {offset // 40 + 1} 批复查：候选 {len(batch)}，通过 {len(ids)}，跳过 {len(batch) - len(ids)}。"
+        )
         if not ids:
             continue
         if not active():
@@ -123,11 +136,90 @@ def scan(settings, report, active):
                 report.details.append(f"{status} · {describe(latest[key], now)}")
 
 
+SEEDING = {"uploading", "stalledUP", "forcedUP"}
+SAFE_MODES = {"link", "reflink", "copy"}
+
+
+def seeding_task(rows, key):
+    for row in rows:
+        if row.get("hash") == key and row.get("state") in SEEDING:
+            if row.get("progress") == 1 and row.get("amount_left") == 0 and row.get("added_on", 0) > 0:
+                return row
+    raise CleanupError("任务已移除、未完成或当前未做种，跳过。")
+
+
+def verify_transfer(service, row, rows, history_id):
+    """按 qB 文件清单和 MP 本地路径映射核对整批视频，拒绝软链接及共享源。"""
+    key = row["hash"]
+    root = row.get("content_path")
+    if not root or not row.get("save_path"):
+        raise CleanupError("下载路径不完整。")
+    for other in rows:
+        if other.get("hash") == key:
+            continue
+        path = other.get("content_path")
+        if path and (Path(path).is_relative_to(root) or Path(root).is_relative_to(path)):
+            raise CleanupError("其他任务共用下载内容，跳过。")
+
+    records = [item for item in TransferHistoryOper().list_by_hash(key) if item.downloader == service.name]
+    if not any(item.id == history_id for item in records):
+        raise CleanupError("本次整理记录不存在。")
+    history = {
+        Path(item.src.removeprefix("local:")): item for item in sorted(records, key=lambda rec: rec.id) if item.src
+    }
+    files = service.instance.get_files(tid=key)
+    if not files:
+        raise CleanupError("读取种子文件列表失败。")
+    extensions = {ext.lower() for ext in settings.RMT_MEDIAEXT}
+    checked = 0
+    content = Path(service.module.normalize_return_path(Path(root), service.name))
+    for entry in files:
+        name = Path(entry["name"])
+        if entry.get("priority") == 0 or name.suffix.lower() not in extensions:
+            continue
+        if name.is_absolute() or ".." in name.parts:
+            raise CleanupError("无法识别文件路径。")
+        source = Path(service.module.normalize_return_path(Path(row["save_path"]) / name, service.name))
+        item = history.get(source)
+        if not item or not item.status or item.mode not in SAFE_MODES or not item.dest:
+            raise CleanupError("存在未成功整理的视频或不支持的整理方式。")
+        if item.src_storage != "local" or not item.dest_storage or not source.is_absolute():
+            raise CleanupError("无法核验下载来源或整理目标。")
+        size = entry.get("size", 0)
+        if size <= 0 or source.stat().st_size != size:
+            raise CleanupError("源文件大小不一致。")
+        dest = Path(item.dest.removeprefix(f"{item.dest_storage}:"))
+        if not dest.is_absolute() or ".." in dest.parts:
+            raise CleanupError("无法识别整理目标路径。")
+        if item.dest_storage == "local":
+            if dest.is_symlink() or not dest.is_file() or dest.stat().st_size != size:
+                raise CleanupError("本地目标缺失、大小不符或为软链接。")
+            if dest.resolve().is_relative_to(content.resolve()) or dest.resolve() == source.resolve():
+                raise CleanupError("目标仍在下载内容中，跳过。")
+        else:
+            if item.mode != "copy":
+                raise CleanupError("网盘仅支持复制整理。")
+            target = StorageChain().get_file_item(storage=item.dest_storage, path=dest)
+            if (
+                not target
+                or target.type != "file"
+                or target.size != size
+                or target.storage != item.dest_storage
+                or not target.path
+                or Path(target.path) != dest
+            ):
+                raise CleanupError("MP 未能确认网盘文件、路径或大小，跳过。")
+        checked += 1
+    if not checked:
+        raise CleanupError("没有可核验的视频文件。")
+    return checked
+
+
 class QbCleanup(_PluginBase):
     plugin_name = "自用qb删种"
     plugin_desc = "按添加时长清理已完成的 qBittorrent 任务，支持预览和 Telegram 通知。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.1.1"
+    plugin_version = "1.2.0"
     plugin_author = "HalfStepTatian"
     author_url = "https://github.com/HalfStepTatian"
     plugin_config_prefix = "qbcleanup_"
@@ -137,6 +229,8 @@ class QbCleanup(_PluginBase):
     def __init__(self):
         super().__init__()
         self._lock = Lock()
+        self._queue_lock = Lock()
+        self._pending = {}
         self._settings = Settings()
         self._warning = ""
 
@@ -147,10 +241,12 @@ class QbCleanup(_PluginBase):
             self._settings = Settings.model_validate(config or {})
         except ValidationError:
             self._warning = "配置无效，请检查分钟数和清理方式后重新保存。"
-        if not self._settings.downloader and self._settings.enabled:
+        if not self._settings.downloader and (self._settings.enabled or self._settings.after_transfer):
             self._warning = "请先在设置中选择一个 qBittorrent 下载器。"
         cfg = self._settings
-        status = "已启用" if self.get_state() else "已关闭"
+        status = "已启用" if cfg.enabled and not cfg.after_transfer else "已关闭"
+        if cfg.after_transfer:
+            logger.info("整理联动已开启，整理成功 60 秒后复查并删除任务和下载文件。")
         logger.info(
             f"{self.plugin_name} v{self.plugin_version} 加载完成 · 定时清理{status} · {MODES[cfg.mode]} · "
             f"检查间隔 {cfg.interval} 分钟 · 保留 {cfg.minutes} 分钟 · "
@@ -162,13 +258,17 @@ class QbCleanup(_PluginBase):
     def stop_service(self):
         if self.get_state():
             logger.info(f"{self.plugin_name} v{self.plugin_version} 停止定时清理。")
-        self._settings = Settings()
+        with self._queue_lock:
+            self._settings = Settings()
+            pending, self._pending = self._pending, {}
+        for key, (token, _, _) in pending.items():
+            scheduler.remove_plugin_once_job(self.__class__.__name__, f"transfer_{key}_{token}")
 
     def get_state(self):
-        return self._settings.enabled and bool(self._settings.downloader)
+        return (self._settings.enabled or self._settings.after_transfer) and bool(self._settings.downloader)
 
     def get_service(self):
-        if not self.get_state():
+        if not self.get_state() or self._settings.after_transfer:
             return []
         return [
             {
@@ -179,6 +279,105 @@ class QbCleanup(_PluginBase):
                 "func": self.run,
             }
         ]
+
+    @eventmanager.register([EventType.TransferComplete, EventType.TransferFailed])
+    def transfer_event(self, event):
+        cfg = self._settings
+        data = event.event_data or {}
+        key = data.get("download_hash")
+        if not cfg.after_transfer or not cfg.downloader or data.get("downloader") != cfg.downloader:
+            return
+        if not isinstance(key, str) or not HASH.fullmatch(key):
+            return
+        info = data.get("transferinfo")
+        if isinstance(info, dict):
+            try:
+                info = TransferInfo.model_validate(info) if info.get("success") is True else None
+            except ValidationError:
+                info = None
+        history_id = data.get("transfer_history_id")
+        with self._queue_lock:
+            if cfg is not self._settings:
+                return
+            self._pending.pop(key, None)
+            if (
+                event.event_type != EventType.TransferComplete
+                or not history_id
+                or not isinstance(info, TransferInfo)
+                or not info.success
+                or info.overwrite_skipped
+                or info.fail_list
+                or (info.transfer_type and info.transfer_type not in SAFE_MODES)
+            ):
+                logger.info(f"整理联动 {key[:8]}：整理失败或方式不支持，取消清理。")
+                return
+            token = time.monotonic_ns()
+            self._pending[key] = (token, history_id, int(time.time()))
+        scheduled = scheduler.add_plugin_once_job(
+            self.__class__.__name__,
+            f"transfer_{key}_{token}",
+            self.finish_transfer,
+            "自用qb删种 · 整理后复查",
+            delay_seconds=60,
+            func_kwargs={"key": key, "token": token},
+        )
+        if not scheduled:
+            with self._queue_lock:
+                if self._pending.get(key, (None,))[0] == token:
+                    self._pending.pop(key)
+            logger.warning("整理联动调度失败，本次跳过。")
+        else:
+            logger.info(f"整理联动 {key[:8]}：60 秒后复查做种状态和整理文件。")
+
+    def finish_transfer(self, key, token):
+        with self._lock:
+            with self._queue_lock:
+                pending = self._pending.get(key)
+                cfg = self._settings
+                if not cfg.after_transfer or not pending or pending[0] != token:
+                    return
+            report = Report(
+                when=datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"),
+                downloader=cfg.downloader,
+                mode="transfer",
+                minutes=0,
+            )
+            try:
+                service = DownloaderHelper().get_service(name=cfg.downloader, type_filter="qbittorrent")
+                if not service or not service.instance:
+                    raise CleanupError("下载器未连接。")
+                client = service.instance
+                rows = read_tasks(client)
+                report.total = 1
+                row = seeding_task(rows, key)
+                if row["added_on"] >= pending[2]:
+                    raise CleanupError("任务添加时间过晚，可能已重新添加。")
+                count = verify_transfer(service, row, rows, pending[1])
+                current = seeding_task(read_tasks(client, [key]), key)
+                if any(
+                    current.get(field) != row.get(field) for field in ("added_on", "content_path", "save_path")
+                ):
+                    raise CleanupError("任务信息发生变化。")
+                with self._queue_lock:
+                    if self._settings is not cfg or self._pending.get(key) != pending:
+                        return
+                    self._pending.pop(key)
+                report.matched = 1
+                if not client.delete_torrents(delete_file=True, ids=[key]):
+                    raise CleanupError("删除请求失败。")
+                report.submitted = 1
+                report.removed = int(not any(r.get("hash") == key for r in read_tasks(client, [key])))
+                report.details = [f"核验 {count} 个视频 · {describe(row, int(time.time()))}"]
+            except CleanupError as error:
+                report.error = str(error)
+            except Exception as error:
+                report.error = f"整理联动核查异常（{type(error).__name__}），请核对任务。"
+            finally:
+                with self._queue_lock:
+                    if self._pending.get(key) == pending:
+                        self._pending.pop(key)
+            logger.info(f"整理联动 {key[:8]}：{report.error or report.summary()}")
+            self._record(report, notify=cfg.telegram and cfg is self._settings)
 
     def get_api(self):
         return [
@@ -207,7 +406,7 @@ class QbCleanup(_PluginBase):
         return self._execute(preview=True, record=True)
 
     def run(self):
-        if self.get_state():
+        if self.get_state() and not self._settings.after_transfer:
             self._execute(preview=False, record=True)
 
     def _execute(self, *, preview, record):
@@ -226,6 +425,8 @@ class QbCleanup(_PluginBase):
             try:
                 if not settings.downloader or (not preview and not settings.enabled):
                     raise CleanupError(self._warning or "请先选择下载器。")
+                if settings.after_transfer and not preview:
+                    raise CleanupError("整理联动已接管，跳过定时清理。")
                 source = "手动预览" if preview else "定时服务"
                 logger.info(f"{source}开始 · {MODES[report.mode]} · 保留 {settings.minutes} 分钟")
                 scan(settings, report, lambda: settings is self._settings)
@@ -252,7 +453,7 @@ class QbCleanup(_PluginBase):
         except Exception:
             logger.error("自用qb删种：保存运行记录失败。")
         if notify:
-            lines = [f"{report.downloader} · 满 {report.minutes} 分钟", report.summary(), report.error]
+            lines = [f"{report.downloader} · {report.timing()}", report.summary(), report.error]
             lines.extend(report.details)
             try:
                 self.post_message(
@@ -276,7 +477,7 @@ class QbCleanup(_PluginBase):
     def get_form(self):
         names = [name for name, cfg in DownloaderHelper().get_configs().items() if cfg.type == "qbittorrent"]
         reports = self._history()
-        defaults = {**Settings().model_dump(), "section": "general"}
+        defaults = {**self._settings.model_dump(), "section": "general"}
         return settings_view(names, reports[0] if reports else None, self.plugin_version), defaults
 
     def get_page(self):
@@ -482,7 +683,24 @@ def settings_view(names, latest, version):
             "div",
             "box",
             heading("power", "运行状态"),
-            setting("启用定时清理", "按下方设置的间隔检查任务", "VSwitch", "enabled"),
+            setting(
+                "整理后删种及文件",
+                "独立开关。整理成功 60 秒后复查做种状态，开启时暂停按时长清理。",
+                "VSwitch",
+                "after_transfer",
+            ),
+            node(
+                "div",
+                "notice danger",
+                text="将删除 qB 任务和下载文件，支持本地复制、硬链接、写时复制及可核验的网盘复制。整季视频全部核验后才执行。",
+                show="model.after_transfer",
+            ),
+            node(
+                "div",
+                "",
+                setting("启用定时清理", "按下方设置的间隔检查任务", "VSwitch", "enabled"),
+                show="!model.after_transfer",
+            ),
             setting("发送通知", "通过 Telegram 发送定时运行报告", "VSwitch", "telegram"),
             setting(
                 "下载器",
@@ -497,15 +715,22 @@ def settings_view(names, latest, version):
         node(
             "div",
             "box",
-            heading("clock-outline", "时间设置"),
+            heading("clock-outline", "定时清理时间"),
             minutes_field("检查间隔", "两次自动检查之间的时间", "interval", 10080),
             minutes_field("保留时长", "从任务添加到下载器时开始计算", "minutes", 525600),
+            show="!model.after_transfer",
         ),
         show="!['rules','alerts'].includes(model.section)",
     )
     rules = node(
         "div",
         "",
+        node(
+            "div",
+            "notice danger",
+            text="整理联动生效中，下面的定时规则已暂停。手动预览仅模拟按时长筛选。",
+            show="model.after_transfer",
+        ),
         intro("delete-sweep-outline", "清理规则", "仅处理已完成、剩余字节为零且达到保留时长的任务"),
         node(
             "div",
@@ -555,13 +780,22 @@ def settings_view(names, latest, version):
         "aside",
         "box overview",
         heading("clock-outline", "运行节奏"),
-        datum("power", "定时清理", "{{ model.enabled ? '已开启' : '已关闭' }}"),
-        datum("timer-outline", "检查间隔", "{{ model.interval ? model.interval + ' 分钟' : '待填写' }}"),
-        datum("history", "保留时长", "{{ model.minutes ? model.minutes + ' 分钟' : '待填写' }}"),
+        datum("power", "整理联动", "{{ model.after_transfer ? '延迟 60 秒' : '已关闭' }}"),
+        datum("power", "定时清理", "{{ model.after_transfer ? '暂停' : model.enabled ? '已开启' : '已关闭' }}"),
+        datum(
+            "timer-outline",
+            "检查间隔",
+            "{{ model.after_transfer ? '暂停' : model.interval ? model.interval + ' 分钟' : '待填写' }}",
+        ),
+        datum(
+            "history",
+            "保留时长",
+            "{{ model.after_transfer ? '暂停' : model.minutes ? model.minutes + ' 分钟' : '待填写' }}",
+        ),
         datum(
             "shield-check-outline",
             "清理方式",
-            "{{ model.mode === 'files' ? '含文件' : model.mode === 'task' ? '仅任务' : '仅预览' }}",
+            "{{ model.after_transfer ? '整理后含文件' : model.mode === 'files' ? '含文件' : model.mode === 'task' ? '仅任务' : '仅预览' }}",
         ),
         datum("bell-outline", "通知", "{{ model.telegram ? 'Telegram' : '已关闭' }}"),
         heading("chart-box-outline", "最近运行"),
@@ -574,18 +808,21 @@ def settings_view(names, latest, version):
 
 
 def history_view(cfg, warning, reports, plugin_id):
-    status = f"每 {cfg.interval} 分钟检查" if cfg.enabled and cfg.downloader else "定时清理已关闭"
+    status = "定时清理已开启" if cfg.enabled and cfg.downloader else "定时清理已关闭"
+    timing = f"{status} · 检查间隔 {cfg.interval} 分钟 · 保留时长 {cfg.minutes} 分钟 · {MODES[cfg.mode]}"
+    if cfg.after_transfer:
+        timing = "整理成功后 60 秒 · 仅做种中 · 删除任务和下载文件 · 定时清理暂停"
     controls = [
         intro(
             "chart-box-outline",
             "运行概况",
-            f"{cfg.downloader or '未选择下载器'} · {status} · 保留 {cfg.minutes} 分钟 · {MODES[cfg.mode]}",
+            f"{cfg.downloader or '未选择下载器'} · {timing}",
         )
     ]
     if cfg.downloader:
         button = node(
             "VBtn",
-            text="立即预览",
+            text="按时长预览" if cfg.after_transfer else "立即预览",
             color="#8050e2",
             variant="flat",
             rounded="lg",
@@ -639,7 +876,7 @@ def history_view(cfg, warning, reports, plugin_id):
                     "summary",
                     "",
                     node("span", "badge", text=MODES.get(report.mode, report.mode)),
-                    label(report.when, f"{report.downloader} · 保留 {report.minutes} 分钟"),
+                    label(report.when, f"{report.downloader} · {report.timing()}"),
                     node("span", "runinfo", text=report.summary()),
                     icon("chevron-down", 18, "chevron"),
                 ),
