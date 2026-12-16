@@ -1,8 +1,6 @@
 """按添加时间清理 MoviePilot 中指定的 qBittorrent 下载器。"""
 
 import re
-import shutil
-import stat
 import time
 from collections import Counter
 from datetime import datetime
@@ -63,8 +61,6 @@ class Report(BaseModel):
     matched: int = 0
     submitted: int = 0
     removed: int = 0
-    verified: int | None = None
-    files_gone: int = 0
     skipped: str = ""
     disks: list[str] = Field(default_factory=list)
     error: str = ""
@@ -77,9 +73,7 @@ class Report(BaseModel):
         counts = f"扫描 {self.total} · 命中 {self.matched}"
         if self.mode != "preview":
             counts += f" · 已提交 {self.submitted} · 任务移除 {self.removed} · 任务待确认 {self.submitted - self.removed}"
-        if self.verified is not None:
-            counts += f" · 完整清理 {self.verified} 项 / {self.files_gone} 个文件"
-        elif self.mode == "task":
+        if self.mode == "task":
             counts += " · 保留文件"
         return counts
 
@@ -177,51 +171,32 @@ def seeding_task(rows, key):
     return row
 
 
-def snapshot(service, row):
-    save = Path(row["save_path"])
-    base = Path(service.module.normalize_return_path(save, service.name))
-    if not base.is_absolute() or ".." in base.parts:
-        raise CleanupError("请检查 MP 下载目录映射，仅支持本地可见的下载源。")
-    root = base.resolve(strict=True)
-    device = root.stat().st_dev
-    files = []
-    for item in service.instance.get_files(tid=row["hash"]) or []:
-        rel = Path(item["name"])
-        if rel.anchor or ".." in rel.parts or not rel.name:
-            raise CleanupError("文件清单包含异常路径。")
-        path = root / rel
-        if not (save / rel).is_relative_to(row["content_path"]) or path.parent.resolve(strict=True) != path.parent:
-            raise CleanupError("文件与下载路径不一致，请检查目录映射。")
-        info = path.lstat()
-        if info.st_dev != device or not stat.S_ISREG(info.st_mode) or info.st_size != item["size"]:
-            raise CleanupError("下载源类型、大小或磁盘不一致。")
-        files.append(path)
-    if not files or len(set(files)) != len(files):
-        raise CleanupError("未取得有效的 qB 文件清单。")
-    return root, device, files
+def qb_free(client):
+    try:
+        value = client.qbc.sync_maindata(rid=0)["server_state"]["free_space_on_disk"]
+        if type(value) is int and value >= 0:
+            return value
+    except Exception as exc:
+        logger.debug(f"qB 空间查询失败（{type(exc).__name__}）")
+    return None
 
 
-def residual(plan):
-    root, device, files = plan
-    left = []
-    for path in files:
-        try:
-            path.lstat()
-            left.append(path)
-        except FileNotFoundError:
-            pass
-    if root.stat().st_dev != device:
-        raise CleanupError("下载盘挂载发生变化。")
-    return left
+def space_report(before, after):
+    def size(n):
+        return "未知" if n is None else f"{n / 2**30:.2f} GiB"
+
+    line = f"qB 默认下载盘可用空间 · 删除前 {size(before)} → 删除后 {size(after)}"
+    if before is None or after is None:
+        return line + " · 净变化未知"
+    change = after - before
+    delta = f"{change / 2**30:+.2f} GiB" if change == 0 or abs(change) >= 2**30 else f"{change / 2**20:+.3f} MiB"
+    return line + f" · 净变化 {delta}"
 
 
 def delete_batch(service, report, targets, active):
     client = service.instance
     with_files = report.mode != "task"
-    plans = {}
-    volumes = {}
-    if with_files:
-        report.verified = report.verified or 0
+    ids = []
 
     def issue(message):
         logger.warning(message)
@@ -229,28 +204,10 @@ def delete_batch(service, report, targets, active):
         if len(report.details) < 20:
             report.details.append(message)
 
-    for row in targets:
-        key = row["hash"]
-        try:
-            if with_files:
-                root, device, files = snapshot(service, row)
-                if device not in volumes:
-                    volumes[device] = (root, shutil.disk_usage(root).free)
-                plans[key] = (root, device, files)
-            else:
-                plans[key] = None
-        except CleanupError as exc:
-            issue(f"【跳过】{key[:8]} · {exc}")
-        except Exception as exc:
-            issue(f"【跳过】{key[:8]} · 无法核实下载源，请检查 MP 路径映射和权限（{type(exc).__name__}）。")
-    if not plans:
-        return
     fresh = read_tasks(client)
     current = {r.get("hash"): r for r in fresh}
     for row in targets:
         key = row["hash"]
-        if key not in plans:
-            continue
         try:
             new = current.get(key, {})
             if any(
@@ -260,69 +217,43 @@ def delete_batch(service, report, targets, active):
                 raise CleanupError("任务或状态已变化。")
             if with_files:
                 check_shared_path(new, fresh)
-                if residual(plans[key]) != plans[key][2]:
-                    raise CleanupError("下载文件发生变化。")
             if report.mode == "transfer" and TransferPendingOper().has_torrent_tasks(
                 download_hash=key, downloader=report.downloader
             ):
                 raise CleanupError("仍有未完成或失败的整理任务。")
         except CleanupError as exc:
             issue(f"【跳过】{key[:8]} · {exc}")
-            plans.pop(key)
-    ids = list(plans)
+        else:
+            ids.append(key)
     if not ids:
         return
+    before = qb_free(client) if with_files else None
     if not active():
         raise CleanupError("配置或整理事件已变更，取消本批删除。")
     try:
         if not client.delete_torrents(delete_file=with_files, ids=ids):
             raise CleanupError("删除请求失败，请核对 qB 任务及下载文件。")
         report.submitted += len(ids)
-        for delay in (0.2, 0.4, 0.8, 1.6, 2):
+        logger.info(f"【qB 已受理】{len(ids)} 项 · deleteFiles={str(with_files).lower()}")
+        for delay in (0.5, 0.5, 1, 1, 2):
             time.sleep(delay)
             remaining = {r["hash"] for r in read_tasks(client, ids)}
-            left = {k: residual(v) if v else [] for k, v in plans.items()}
-            if not remaining.intersection(ids) and not any(left.values()):
+            if not remaining.intersection(ids):
                 break
-        for key, plan in plans.items():
-            gone = key not in remaining
-            report.removed += int(gone)
+        for key in ids:
             name = f"{key[:8]} · {describe(current[key], int(time.time()))}"
-            if not gone or left[key]:
-                state = "任务已移除" if gone else "任务仍存在"
-                if left[key]:
-                    state += f" · 残留 {len(left[key])} 个文件，如 {left[key][0].name[:90]}"
-                elif plan:
-                    state += " · 下载源文件已消失"
-                issue(f"【需核对】{state} · {name}")
+            if key in remaining:
+                issue(f"【需核对】任务仍在 qB 中 · {name}")
                 continue
-            state = "仅移除任务，保留文件"
-            if plan:
-                report.verified += 1
-                report.files_gone += len(plan[2])
-                state = f"任务已移除，已核实 {len(plan[2])} 个下载文件消失"
+            report.removed += 1
+            state = "任务已移除，已请求同时删除下载文件" if with_files else "仅移除任务，保留文件"
             line = f"{state} · {name}"
             logger.info(f"【删除回查】{line}")
             if len(report.details) < 20:
                 report.details.append(line)
     finally:
-        for device, (root, before) in volumes.items():
-            if not any(v and v[1] == device for v in plans.values()):
-                continue
-            line = f"下载盘 {root.name or root.anchor} · 可用空间 {before / 2**30:.2f} GiB → "
-            try:
-                if root.stat().st_dev != device:
-                    raise OSError
-                after = shutil.disk_usage(root).free
-                change = after - before
-                delta = (
-                    f"{change / 2**30:+.2f} GiB"
-                    if change == 0 or abs(change) >= 2**30
-                    else f"{change / 2**20:+.3f} MiB"
-                )
-                line += f"{after / 2**30:.2f} GiB · 净变化 {delta}"
-            except OSError:
-                line += "读取失败"
+        if with_files:
+            line = space_report(before, qb_free(client))
             report.disks.append(line)
             logger.info(line)
 
@@ -366,9 +297,9 @@ def history_ready(history, row, downloader):
 
 class QbCleanup(_PluginBase):
     plugin_name = "自用qb删种"
-    plugin_desc = "整理成功后延迟清理 qB 任务和下载文件，核对文件、磁盘空间并通过 MP 通知。"
+    plugin_desc = "整理成功后延迟清理 qB 任务和下载文件，通过 qB API 读取磁盘空间并通过 MP 通知。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.4.0"
+    plugin_version = "1.4.1"
     plugin_author = "HalfStepTatian"
     author_url = "https://github.com/HalfStepTatian"
     plugin_config_prefix = "qbcleanup_"
@@ -584,7 +515,7 @@ class QbCleanup(_PluginBase):
             if report.error:
                 logger.warning(f"【{'需核对' if report.submitted else '未执行删除'}】{key[:8]} · {report.error}")
             else:
-                logger.info(f"【核验完成】{key[:8]} · {report.summary()}")
+                logger.info(f"【回查完成】{key[:8]} · {report.summary()}")
             self._record(report, notify=cfg.telegram and cfg is self._settings)
 
             return report
@@ -819,8 +750,6 @@ class QbCleanup(_PluginBase):
                 if report.submitted and report.error
                 else "未执行"
                 if report.error
-                else "已核实"
-                if report.verified
                 else "已移除任务"
                 if report.removed
                 else "无操作"
@@ -1111,7 +1040,7 @@ def settings_view(names, latest, version):
             node(
                 "div",
                 "notice danger",
-                text="MP 报告整理成功后等待 60 秒，仍在做种才删除 qB 任务和下载文件。整理失败、未完成或 MP 无法核实下载源时跳过，不查询网盘。",
+                text="MP 报告整理成功后等待 60 秒，仍在做种才删除 qB 任务和下载文件。整理失败或未完成时跳过。仅调用 qB API，不读取本地文件。",
                 show="model.after_transfer",
             ),
             node(
@@ -1202,7 +1131,10 @@ def settings_view(names, latest, version):
             "box",
             heading("send-outline", "MP 通知"),
             setting(
-                "发送运行报告", "整理联动、手动和定时运行后发送结果，含文件核验与磁盘变化。", "VSwitch", "telegram"
+                "发送运行报告",
+                "整理联动、手动和定时运行后发送结果，含任务结果与 qB 默认下载盘空间变化。",
+                "VSwitch",
+                "telegram",
             ),
             node("div", "pair", label("报告内容", "下载器、清理方式、扫描与命中数量，以及最多 20 条任务明细。")),
         ),
@@ -1307,7 +1239,7 @@ def dashboard(rows, pending, removed, plugin_id):
         node(
             "div",
             "hint",
-            text="累计为 v1.3.0 起移除的任务数。文件核验与磁盘净变化见运行记录，硬链接可能不释放空间。",
+            text="累计为 v1.3.0 起移除的任务数。空间取自 qB 默认下载盘，可能与任务所在磁盘不同。",
         ),
     ]
     if pending:
