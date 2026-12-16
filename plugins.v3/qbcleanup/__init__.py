@@ -104,6 +104,7 @@ def scan(settings, report, active):
             raise CleanupError("复查完成状态失败，已停止后续批次。")
         latest = candidates(fresh, settings.minutes, int(time.time()))
         ids = [key for key in batch if key in latest and latest[key]["added_on"] == targets[key]["added_on"]]
+        logger.info(f"第 {offset // 40 + 1} 批复查：候选 {len(batch)}，通过 {len(ids)}，跳过 {len(batch) - len(ids)}。")
         if not ids:
             continue
         if not active():
@@ -112,6 +113,8 @@ def scan(settings, report, active):
             raise CleanupError("删除请求失败，请在下载器中核对任务。")
         report.submitted += len(ids)
         remaining = {row["hash"] for row in read_tasks(client, ids)}
+        pending = len(remaining.intersection(ids))
+        logger.info(f"删除回查：已移除 {len(ids) - pending}，待确认 {pending}。")
         for key in ids:
             removed = key not in remaining
             report.removed += int(removed)
@@ -124,7 +127,7 @@ class QbCleanup(_PluginBase):
     plugin_name = "自用qb删种"
     plugin_desc = "按添加时长清理已完成的 qBittorrent 任务，支持预览和 Telegram 通知。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.1.1"
     plugin_author = "HalfStepTatian"
     author_url = "https://github.com/HalfStepTatian"
     plugin_config_prefix = "qbcleanup_"
@@ -144,11 +147,21 @@ class QbCleanup(_PluginBase):
             self._settings = Settings.model_validate(config or {})
         except ValidationError:
             self._warning = "配置无效，请检查分钟数和清理方式后重新保存。"
-            return
         if not self._settings.downloader and self._settings.enabled:
             self._warning = "请先在设置中选择一个 qBittorrent 下载器。"
+        cfg = self._settings
+        status = "已启用" if self.get_state() else "已关闭"
+        logger.info(
+            f"{self.plugin_name} v{self.plugin_version} 加载完成 · 定时清理{status} · {MODES[cfg.mode]} · "
+            f"检查间隔 {cfg.interval} 分钟 · 保留 {cfg.minutes} 分钟 · "
+            f"下载器{'已选择' if cfg.downloader else '未选择'} · Telegram {'开启' if cfg.telegram else '关闭'}"
+        )
+        if self._warning:
+            logger.warning(self._warning)
 
     def stop_service(self):
+        if self.get_state():
+            logger.info(f"{self.plugin_name} v{self.plugin_version} 停止定时清理。")
         self._settings = Settings()
 
     def get_state(self):
@@ -213,11 +226,18 @@ class QbCleanup(_PluginBase):
             try:
                 if not settings.downloader or (not preview and not settings.enabled):
                     raise CleanupError(self._warning or "请先选择下载器。")
+                source = "手动预览" if preview else "定时服务"
+                logger.info(f"{source}开始 · {MODES[report.mode]} · 保留 {settings.minutes} 分钟")
                 scan(settings, report, lambda: settings is self._settings)
             except CleanupError as error:
                 report.error = str(error)
             except Exception as error:
                 report.error = f"下载器处理异常（{type(error).__name__}），请核对任务状态。"
+            title = f"{self.plugin_name} · {MODES[report.mode]}"
+            if report.error:
+                logger.error(f"{title} {report.error} · {report.summary()}")
+            else:
+                logger.info(f"{title} {report.summary()}")
             if record:
                 self._record(report, notify=not preview and settings.telegram and settings is self._settings)
             return report
@@ -226,10 +246,6 @@ class QbCleanup(_PluginBase):
 
     def _record(self, report, *, notify):
         title = f"{self.plugin_name} · {MODES[report.mode]}"
-        if report.error:
-            logger.error(f"{title} {report.error}")
-        else:
-            logger.info(f"{title} {report.summary()}")
         try:
             history = self.get_data("runs") or []
             self.save_data("runs", [report.model_dump(), *history[:9]])
@@ -261,7 +277,7 @@ class QbCleanup(_PluginBase):
         names = [name for name, cfg in DownloaderHelper().get_configs().items() if cfg.type == "qbittorrent"]
         reports = self._history()
         defaults = {**Settings().model_dump(), "section": "general"}
-        return settings_view(names, reports[0] if reports else None), defaults
+        return settings_view(names, reports[0] if reports else None, self.plugin_version), defaults
 
     def get_page(self):
         return history_view(self._settings, self._warning, self._history(), self.__class__.__name__)
@@ -443,7 +459,7 @@ def datum(symbol, caption, value):
     return node("div", "datum", icon(symbol, 16), node("span", text=caption), content)
 
 
-def settings_view(names, latest):
+def settings_view(names, latest, version):
     rail = node(
         "nav",
         "rail",
@@ -454,7 +470,7 @@ def settings_view(names, latest):
         node(
             "div",
             "about",
-            node("b", text="自用qb删种"),
+            node("b", text=f"自用qb删种 v{version}"),
             node("div", "hint", text="保存设置后，可在数据页预览符合条件的任务。"),
         ),
     )
