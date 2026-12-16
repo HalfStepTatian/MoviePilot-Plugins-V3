@@ -19,7 +19,9 @@ from app.sdk.services import DownloaderHelper
 from pydantic import BaseModel, Field, ValidationError
 
 MODES = {"preview": "仅预览", "task": "仅删除任务", "files": "删除任务和下载文件", "transfer": "整理后删种及文件"}
-COMPLETE = {"uploading", "stalledUP", "forcedUP", "queuedUP", "pausedUP", "stoppedUP"}
+# 整理联动（含历史补清）只删仍在做种的任务。按时长清理沿用更宽的已完成状态。
+SEEDING = {"uploading", "stalledUP", "forcedUP"}
+COMPLETE = SEEDING | {"queuedUP", "pausedUP", "stoppedUP"}
 HASH = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
 
 
@@ -161,9 +163,6 @@ def scan(settings, report, active):
                 report.details.append(f"{status} · {describe(latest[key], now)}")
 
 
-SEEDING = {"uploading", "stalledUP", "forcedUP"}
-
-
 def seeding_task(rows, key):
     for row in rows:
         if row.get("hash") == key and row.get("state") in SEEDING:
@@ -213,7 +212,7 @@ class QbCleanup(_PluginBase):
     plugin_name = "自用qb删种"
     plugin_desc = "按添加时长清理已完成的 qBittorrent 任务，支持预览和 Telegram 通知。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.2.3"
+    plugin_version = "1.2.4"
     plugin_author = "HalfStepTatian"
     author_url = "https://github.com/HalfStepTatian"
     plugin_config_prefix = "qbcleanup_"
@@ -269,7 +268,14 @@ class QbCleanup(_PluginBase):
             pending, self._pending = self._pending, {}
             self._blocked.clear()
         for key, (token, _) in pending.items():
+            self._cancel_transfer(key, token)
+
+    def _cancel_transfer(self, key, token):
+        # 已被派发的回调无法中断，由 finish_transfer 再核对 token。
+        try:
             scheduler.remove_plugin_once_job(self.__class__.__name__, f"transfer_{key}_{token}")
+        except Exception:
+            logger.warning(f"整理联动 {key[:8]}：撤销调度失败，旧回调已失效。")
 
     def get_state(self):
         return (self._settings.enabled or self._settings.after_transfer) and bool(self._settings.downloader)
@@ -305,36 +311,53 @@ class QbCleanup(_PluginBase):
         with self._queue_lock:
             if cfg is not self._settings:
                 return
-            self._pending.pop(key, None)
-            if (
-                event.event_type != EventType.TransferComplete
-                or not isinstance(info, TransferInfo)
-                or not info.success
-                or info.overwrite_skipped
-                or info.fail_list
-                or info.transfer_type in {"softlink", "symlink"}
-            ):
+            previous = self._pending.pop(key, None)
+            valid = (
+                event.event_type == EventType.TransferComplete
+                and isinstance(info, TransferInfo)
+                and info.success
+                and not info.overwrite_skipped
+                and not info.fail_list
+                and info.transfer_type not in {"softlink", "symlink"}
+            )
+            if valid:
+                self._blocked.discard(key)
+                token = time.monotonic_ns()
+                self._pending[key] = (token, int(time.time()))
+            else:
                 self._blocked.add(key)
-                logger.info(f"整理联动 {key[:8]}：整理失败或方式不支持，取消清理。")
+
+        # 不在队列锁内调用宿主，避免与调度器锁交叉。失败事件同样撤销旧任务。
+        if previous:
+            self._cancel_transfer(key, previous[0])
+        if not valid:
+            logger.info(f"整理联动 {key[:8]}：整理失败或方式不支持，取消清理。")
+            return
+        with self._queue_lock:
+            if self._pending.get(key, (None,))[0] != token:
                 return
-            self._blocked.discard(key)
-            token = time.monotonic_ns()
-            self._pending[key] = (token, int(time.time()))
-        scheduled = scheduler.add_plugin_once_job(
-            self.__class__.__name__,
-            f"transfer_{key}_{token}",
-            self.finish_transfer,
-            "自用qb删种 · 整理后复查",
-            delay_seconds=60,
-            func_kwargs={"key": key, "token": token},
-        )
-        if not scheduled:
-            with self._queue_lock:
-                if self._pending.get(key, (None,))[0] == token:
-                    self._pending.pop(key)
-            logger.warning("整理联动调度失败，本次跳过。")
-        else:
-            logger.info(f"整理联动 {key[:8]}：MP 整理成功，60 秒后检查做种状态。")
+        try:
+            scheduled = scheduler.add_plugin_once_job(
+                self.__class__.__name__,
+                f"transfer_{key}_{token}",
+                self.finish_transfer,
+                "自用qb删种 · 整理后复查",
+                delay_seconds=60,
+                func_kwargs={"key": key, "token": token},
+            )
+        except Exception:
+            scheduled = False
+        # 注册期间可能发生新事件或停用，补撤销迟到的注册，不能碰新任务。
+        with self._queue_lock:
+            stale = self._pending.get(key, (None,))[0] != token
+            if not stale and not scheduled:
+                self._pending.pop(key)
+        if stale or not scheduled:
+            self._cancel_transfer(key, token)
+            if not scheduled:
+                logger.warning(f"整理联动 {key[:8]}：调度失败，本次跳过。")
+            return
+        logger.info(f"整理联动 {key[:8]}：MP 整理成功，60 秒后检查做种状态。")
 
     def finish_transfer(self, key, token, manual=False):
         with self._lock:
@@ -342,6 +365,7 @@ class QbCleanup(_PluginBase):
                 pending = self._pending.get(key)
                 cfg = self._settings
                 if not cfg.after_transfer or not pending or pending[0] != token:
+                    logger.debug(f"整理联动 {key[:8]}：跳过已失效的回调。")
                     return
             report = Report(
                 when=datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"),
@@ -512,6 +536,10 @@ class QbCleanup(_PluginBase):
                     continue
                 if not pending_db.has_torrent_tasks(download_hash=key, downloader=cfg.downloader):
                     ids.append(key)
+            for k in ids:
+                old = candidates_by_hash[k][1]
+                if old:
+                    self._cancel_transfer(k, old[0])
             with self._queue_lock:
                 if self._settings is not cfg:
                     raise CleanupError("配置已变更，已停止清理。")
