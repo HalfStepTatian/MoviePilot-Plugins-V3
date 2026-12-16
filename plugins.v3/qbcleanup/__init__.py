@@ -1,7 +1,10 @@
 """按添加时间清理 MoviePilot 中指定的 qBittorrent 下载器。"""
 
 import re
+import shutil
+import stat
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from threading import Lock
@@ -10,7 +13,7 @@ from typing import Literal
 from app.db.oper.transferhistory import TransferHistoryOper
 from app.db.oper.transferpending import TransferPendingOper
 from app.schemas.transfer import TransferInfo
-from app.schemas.types import EventType, MessageType, NotificationChannel
+from app.schemas.types import EventType, MessageType
 from app.sdk import scheduler
 from app.sdk.events import eventmanager
 from app.sdk.logging import logger
@@ -60,6 +63,10 @@ class Report(BaseModel):
     matched: int = 0
     submitted: int = 0
     removed: int = 0
+    verified: int | None = None
+    files_gone: int = 0
+    skipped: str = ""
+    disks: list[str] = Field(default_factory=list)
     error: str = ""
     details: list[str] = Field(default_factory=list)
 
@@ -69,9 +76,11 @@ class Report(BaseModel):
     def summary(self):
         counts = f"扫描 {self.total} · 命中 {self.matched}"
         if self.mode != "preview":
-            counts += (
-                f" · 已提交 {self.submitted} · 已移除 {self.removed} · 待确认 {self.submitted - self.removed}"
-            )
+            counts += f" · 已提交 {self.submitted} · 任务移除 {self.removed} · 任务待确认 {self.submitted - self.removed}"
+        if self.verified is not None:
+            counts += f" · 完整清理 {self.verified} 项 / {self.files_gone} 个文件"
+        elif self.mode == "task":
+            counts += " · 保留文件"
         return counts
 
 
@@ -149,26 +158,173 @@ def scan(settings, report, active):
             continue
         if not active():
             raise CleanupError("配置已变更，已取消本批删除。")
-        if not client.delete_torrents(delete_file=report.mode == "files", ids=ids):
-            raise CleanupError("删除请求失败，请在下载器中核对任务。")
-        report.submitted += len(ids)
-        remaining = {row["hash"] for row in read_tasks(client, ids)}
-        pending = len(remaining.intersection(ids))
-        logger.info(f"删除回查：已移除 {len(ids) - pending}，待确认 {pending}。")
-        for key in ids:
-            removed = key not in remaining
-            report.removed += int(removed)
-            if len(report.details) < 20:
-                status = "已移除" if removed else "待确认"
-                report.details.append(f"{status} · {describe(latest[key], now)}")
+        delete_batch(service, report, [latest[k] for k in ids], active)
 
 
 def seeding_task(rows, key):
-    for row in rows:
-        if row.get("hash") == key and row.get("state") in SEEDING:
-            if row.get("progress") == 1 and row.get("amount_left") == 0 and row.get("added_on", 0) > 0:
-                return row
-    raise CleanupError("任务已移除、未完成或当前未做种，跳过。")
+    row = next((r for r in rows if r.get("hash") == key), None)
+    if row is None:
+        raise CleanupError("当前下载器未找到该哈希，未发起删除。")
+    state = row.get("state")
+    if row.get("progress") != 1 or row.get("amount_left") != 0:
+        raise CleanupError(
+            f"尚未完成 · {state} · 进度 {row.get('progress')} · 剩余 {row.get('amount_left')} 字节。"
+        )
+    if state not in SEEDING:
+        raise CleanupError(f"当前未做种 · qB 状态 {state}，跳过。")
+    if row.get("added_on", 0) <= 0:
+        raise CleanupError("缺少有效添加时间。")
+    return row
+
+
+def snapshot(service, row):
+    save = Path(row["save_path"])
+    base = Path(service.module.normalize_return_path(save, service.name))
+    if not base.is_absolute() or ".." in base.parts:
+        raise CleanupError("请检查 MP 下载目录映射，仅支持本地可见的下载源。")
+    root = base.resolve(strict=True)
+    device = root.stat().st_dev
+    files = []
+    for item in service.instance.get_files(tid=row["hash"]) or []:
+        rel = Path(item["name"])
+        if rel.anchor or ".." in rel.parts or not rel.name:
+            raise CleanupError("文件清单包含异常路径。")
+        path = root / rel
+        if not (save / rel).is_relative_to(row["content_path"]) or path.parent.resolve(strict=True) != path.parent:
+            raise CleanupError("文件与下载路径不一致，请检查目录映射。")
+        info = path.lstat()
+        if info.st_dev != device or not stat.S_ISREG(info.st_mode) or info.st_size != item["size"]:
+            raise CleanupError("下载源类型、大小或磁盘不一致。")
+        files.append(path)
+    if not files or len(set(files)) != len(files):
+        raise CleanupError("未取得有效的 qB 文件清单。")
+    return root, device, files
+
+
+def residual(plan):
+    root, device, files = plan
+    left = []
+    for path in files:
+        try:
+            path.lstat()
+            left.append(path)
+        except FileNotFoundError:
+            pass
+    if root.stat().st_dev != device:
+        raise CleanupError("下载盘挂载发生变化。")
+    return left
+
+
+def delete_batch(service, report, targets, active):
+    client = service.instance
+    with_files = report.mode != "task"
+    plans = {}
+    volumes = {}
+    if with_files:
+        report.verified = report.verified or 0
+
+    def issue(message):
+        logger.warning(message)
+        report.error = report.error or message
+        if len(report.details) < 20:
+            report.details.append(message)
+
+    for row in targets:
+        key = row["hash"]
+        try:
+            if with_files:
+                root, device, files = snapshot(service, row)
+                if device not in volumes:
+                    volumes[device] = (root, shutil.disk_usage(root).free)
+                plans[key] = (root, device, files)
+            else:
+                plans[key] = None
+        except CleanupError as exc:
+            issue(f"【跳过】{key[:8]} · {exc}")
+        except Exception as exc:
+            issue(f"【跳过】{key[:8]} · 无法核实下载源，请检查 MP 路径映射和权限（{type(exc).__name__}）。")
+    if not plans:
+        return
+    fresh = read_tasks(client)
+    current = {r.get("hash"): r for r in fresh}
+    for row in targets:
+        key = row["hash"]
+        if key not in plans:
+            continue
+        try:
+            new = current.get(key, {})
+            if any(
+                new.get(k) != row.get(k)
+                for k in ("added_on", "content_path", "save_path", "progress", "amount_left", "name")
+            ) or new.get("state") not in (SEEDING if report.mode == "transfer" else COMPLETE):
+                raise CleanupError("任务或状态已变化。")
+            if with_files:
+                check_shared_path(new, fresh)
+                if residual(plans[key]) != plans[key][2]:
+                    raise CleanupError("下载文件发生变化。")
+            if report.mode == "transfer" and TransferPendingOper().has_torrent_tasks(
+                download_hash=key, downloader=report.downloader
+            ):
+                raise CleanupError("仍有未完成或失败的整理任务。")
+        except CleanupError as exc:
+            issue(f"【跳过】{key[:8]} · {exc}")
+            plans.pop(key)
+    ids = list(plans)
+    if not ids:
+        return
+    if not active():
+        raise CleanupError("配置或整理事件已变更，取消本批删除。")
+    try:
+        if not client.delete_torrents(delete_file=with_files, ids=ids):
+            raise CleanupError("删除请求失败，请核对 qB 任务及下载文件。")
+        report.submitted += len(ids)
+        for delay in (0.2, 0.4, 0.8, 1.6, 2):
+            time.sleep(delay)
+            remaining = {r["hash"] for r in read_tasks(client, ids)}
+            left = {k: residual(v) if v else [] for k, v in plans.items()}
+            if not remaining.intersection(ids) and not any(left.values()):
+                break
+        for key, plan in plans.items():
+            gone = key not in remaining
+            report.removed += int(gone)
+            name = f"{key[:8]} · {describe(current[key], int(time.time()))}"
+            if not gone or left[key]:
+                state = "任务已移除" if gone else "任务仍存在"
+                if left[key]:
+                    state += f" · 残留 {len(left[key])} 个文件，如 {left[key][0].name[:90]}"
+                elif plan:
+                    state += " · 下载源文件已消失"
+                issue(f"【需核对】{state} · {name}")
+                continue
+            state = "仅移除任务，保留文件"
+            if plan:
+                report.verified += 1
+                report.files_gone += len(plan[2])
+                state = f"任务已移除，已核实 {len(plan[2])} 个下载文件消失"
+            line = f"{state} · {name}"
+            logger.info(f"【删除回查】{line}")
+            if len(report.details) < 20:
+                report.details.append(line)
+    finally:
+        for device, (root, before) in volumes.items():
+            if not any(v and v[1] == device for v in plans.values()):
+                continue
+            line = f"下载盘 {root.name or root.anchor} · 可用空间 {before / 2**30:.2f} GiB → "
+            try:
+                if root.stat().st_dev != device:
+                    raise OSError
+                after = shutil.disk_usage(root).free
+                change = after - before
+                delta = (
+                    f"{change / 2**30:+.2f} GiB"
+                    if change == 0 or abs(change) >= 2**30
+                    else f"{change / 2**20:+.3f} MiB"
+                )
+                line += f"{after / 2**30:.2f} GiB · 净变化 {delta}"
+            except OSError:
+                line += "读取失败"
+            report.disks.append(line)
+            logger.info(line)
 
 
 def check_shared_path(row, rows):
@@ -210,9 +366,9 @@ def history_ready(history, row, downloader):
 
 class QbCleanup(_PluginBase):
     plugin_name = "自用qb删种"
-    plugin_desc = "按添加时长清理已完成的 qBittorrent 任务，支持预览和 Telegram 通知。"
+    plugin_desc = "整理成功后延迟清理 qB 任务和下载文件，核对文件、磁盘空间并通过 MP 通知。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.3.0"
+    plugin_version = "1.4.0"
     plugin_author = "HalfStepTatian"
     author_url = "https://github.com/HalfStepTatian"
     plugin_config_prefix = "qbcleanup_"
@@ -255,7 +411,7 @@ class QbCleanup(_PluginBase):
         )
         logger.info(
             f"{self.plugin_name} v{self.plugin_version} 加载完成 · {policy} · "
-            f"下载器{'已选择' if cfg.downloader else '未选择'} · Telegram {'开启' if cfg.telegram else '关闭'}"
+            f"下载器{'已选择' if cfg.downloader else '未选择'} · MP 通知 {'开启' if cfg.telegram else '关闭'}"
         )
         if self._warning:
             logger.warning(self._warning)
@@ -391,7 +547,9 @@ class QbCleanup(_PluginBase):
                 rows = read_tasks(client)
                 report.total = 1
                 logger.info(f"【到期复查】{key[:8]} · 检查做种状态和 MP 整理结果。")
+                report.details = [f"整理事件 · {key[:8]}"]
                 row = seeding_task(rows, key)
+                report.details = [describe(row, int(time.time()))]
                 if row["added_on"] >= pending[1]:
                     raise CleanupError("任务添加时间过晚，可能已重新添加。")
                 check_shared_path(row, rows)
@@ -408,11 +566,13 @@ class QbCleanup(_PluginBase):
                         return
                     self._pending.pop(key)
                 report.matched = 1
-                if not client.delete_torrents(delete_file=True, ids=[key]):
-                    raise CleanupError("删除请求失败。")
-                report.submitted = 1
-                report.removed = int(not any(r.get("hash") == key for r in read_tasks(client, [key])))
-                report.details = [f"MP 整理成功 · {describe(row, int(time.time()))}"]
+
+                def active():
+                    with self._queue_lock:
+                        return cfg is self._settings and key not in self._blocked and key not in self._pending
+
+                report.details.clear()
+                delete_batch(service, report, [current], active)
             except CleanupError as error:
                 report.error = str(error)
             except Exception as error:
@@ -422,10 +582,9 @@ class QbCleanup(_PluginBase):
                     if self._pending.get(key) == pending:
                         self._pending.pop(key)
             if report.error:
-                logger.warning(f"【{'需核对' if report.submitted else '未确认删除'}】{key[:8]} · {report.error}")
+                logger.warning(f"【{'需核对' if report.submitted else '未执行删除'}】{key[:8]} · {report.error}")
             else:
-                result = "已移除任务" if report.removed else "已提交，待确认"
-                logger.info(f"【{result}】{key[:8]} · {report.details[0]}")
+                logger.info(f"【核验完成】{key[:8]} · {report.summary()}")
             self._record(report, notify=cfg.telegram and cfg is self._settings)
 
             return report
@@ -518,28 +677,38 @@ class QbCleanup(_PluginBase):
         pending_db = TransferPendingOper()
         rows = read_tasks(client)
         report.total = len(rows)
+        reasons = Counter()
         candidates_by_hash = {}
         for row in rows:
             key = row.get("hash")
             if not isinstance(key, str) or not HASH.fullmatch(key):
+                reasons["哈希异常"] += 1
                 continue
             try:
                 seeding_task([row], key)
                 check_shared_path(row, rows)
             except CleanupError:
+                reasons["未做种、未完成或共用路径"] += 1
                 continue
             with self._queue_lock:
                 pending = self._pending.get(key)
                 if key in self._blocked:
+                    reasons["整理失败"] += 1
                     continue
             if pending:
                 if time.monotonic_ns() - pending[0] < 60_000_000_000 or row["added_on"] >= pending[1]:
+                    reasons["未满延迟或重新添加"] += 1
                     continue
             elif not history_ready(history, row, cfg.downloader):
+                reasons["无符合条件的整理记录"] += 1
                 continue
             if pending_db.has_torrent_tasks(download_hash=key, downloader=cfg.downloader):
+                reasons["整理未完成或失败"] += 1
                 continue
             candidates_by_hash[key] = (row, pending)
+        if reasons:
+            report.skipped = "跳过 · " + " · ".join(f"{label} {count}" for label, count in reasons.items())
+            logger.info(report.skipped)
         report.matched = len(candidates_by_hash)
         keys = list(candidates_by_hash)
         if preview:
@@ -575,15 +744,14 @@ class QbCleanup(_PluginBase):
                     self._pending.pop(k, None)
             if not ids:
                 continue
-            if not client.delete_torrents(delete_file=True, ids=ids):
-                raise CleanupError("删除请求失败，已停止后续批次。")
-            report.submitted += len(ids)
-            remaining = {item.get("hash") for item in read_tasks(client, ids)}
-            for k in ids:
-                report.removed += int(k not in remaining)
-                if len(report.details) < 20:
-                    state = "待确认" if k in remaining else "已移除"
-                    report.details.append(f"{state} · {describe(candidates_by_hash[k][0], int(time.time()))}")
+
+            def active(keys=tuple(ids)):
+                with self._queue_lock:
+                    return cfg is self._settings and all(
+                        k not in self._blocked and k not in self._pending for k in keys
+                    )
+
+            delete_batch(service, report, [candidates_by_hash[k][0] for k in ids], active)
 
     def run(self):
         if self.get_state() and not self._settings.after_transfer:
@@ -632,7 +800,6 @@ class QbCleanup(_PluginBase):
             self._lock.release()
 
     def _record(self, report, *, notify):
-        title = f"{self.plugin_name} · {MODES[report.mode]}"
         if report.removed and report.mode != "preview":
             try:
                 totals = self.get_data("removed_totals") or {}
@@ -646,17 +813,36 @@ class QbCleanup(_PluginBase):
         except Exception:
             logger.error("自用qb删种：保存运行记录失败。")
         if notify:
-            lines = [f"{report.downloader} · {report.timing()}", report.summary(), report.error]
-            lines.extend(report.details)
+            source = "手动运行" if report.manual else "整理联动" if report.mode == "transfer" else "定时检查"
+            status = (
+                "需核对"
+                if report.submitted and report.error
+                else "未执行"
+                if report.error
+                else "已核实"
+                if report.verified
+                else "已移除任务"
+                if report.removed
+                else "无操作"
+            )
+            title = f"{self.plugin_name} · {status}"
+            lines = [
+                f"{report.when} · {source}",
+                f"{report.downloader} · {MODES[report.mode]} · {report.timing()}",
+                report.summary(),
+                report.error,
+                report.skipped,
+                *report.disks,
+            ]
+            lines.extend(line for line in report.details if line != report.error)
             try:
                 self.post_message(
-                    channel=NotificationChannel.Telegram,
                     mtype=MessageType.Plugin,
                     title=title,
                     text="\n".join(filter(None, lines))[:3500],
                 )
             except Exception:
-                logger.warning("自用qb删种：请检查 MoviePilot 的 Telegram 通知配置。")
+                logger.warning("自用qb删种：请检查 MoviePilot 的 MP 通知 通知配置。")
 
     def _history(self):
         reports = []
@@ -925,7 +1111,7 @@ def settings_view(names, latest, version):
             node(
                 "div",
                 "notice danger",
-                text="MP 报告整理成功后等待 60 秒，仍在做种才删除 qB 任务和下载文件。整理失败或未完成不删，不查询网盘。",
+                text="MP 报告整理成功后等待 60 秒，仍在做种才删除 qB 任务和下载文件。整理失败、未完成或 MP 无法核实下载源时跳过，不查询网盘。",
                 show="model.after_transfer",
             ),
             node(
@@ -934,7 +1120,7 @@ def settings_view(names, latest, version):
                 setting("启用定时清理", "按下方设置的间隔检查任务", "VSwitch", "enabled"),
                 show="!model.after_transfer",
             ),
-            setting("发送通知", "通过 Telegram 发送定时运行报告", "VSwitch", "telegram"),
+            setting("发送通知", "通过 MP 发送清理结果和磁盘变化", "VSwitch", "telegram"),
             setting(
                 "下载器",
                 "仅检查选中的 qBittorrent 实例" if names else "请先在 MP 中启用 qBittorrent",
@@ -1010,12 +1196,14 @@ def settings_view(names, latest, version):
     alerts = node(
         "div",
         "",
-        intro("bell-outline", "消息通知", "使用 MoviePilot 已配置的 Telegram 渠道"),
+        intro("bell-outline", "消息通知", "沿用 MoviePilot 的插件通知渠道"),
         node(
             "div",
             "box",
-            heading("send-outline", "Telegram"),
-            setting("发送运行报告", "每次定时检查后发送，包括无匹配和执行失败的情况。", "VSwitch", "telegram"),
+            heading("send-outline", "MP 通知"),
+            setting(
+                "发送运行报告", "整理联动、手动和定时运行后发送结果，含文件核验与磁盘变化。", "VSwitch", "telegram"
+            ),
             node("div", "pair", label("报告内容", "下载器、清理方式、扫描与命中数量，以及最多 20 条任务明细。")),
         ),
         node("div", "notice", text="接收人和代理沿用 MP 通知设置。手动预览只更新运行记录。"),
@@ -1042,7 +1230,7 @@ def settings_view(names, latest, version):
             "清理方式",
             "{{ model.after_transfer ? '整理后含文件' : model.mode === 'files' ? '含文件' : model.mode === 'task' ? '仅任务' : '仅预览' }}",
         ),
-        datum("bell-outline", "通知", "{{ model.telegram ? 'Telegram' : '已关闭' }}"),
+        datum("bell-outline", "通知", "{{ model.telegram ? 'MP 通知' : '已关闭' }}"),
         heading("chart-box-outline", "最近运行"),
         datum("magnify", "已扫描", latest.total if latest else "—"),
         datum("filter-outline", "符合条件", latest.matched if latest else "—"),
@@ -1073,7 +1261,7 @@ def dashboard(rows, pending, removed, plugin_id):
         ("database-outline", "当前种子", total if rows is not None else "—"),
         ("upload-network-outline", "做种中", counts[0] if rows is not None else "—"),
         ("timer-sand", "等待复查", len(pending)),
-        ("check-circle-outline", "累计已删除", removed),
+        ("check-circle-outline", "累计移除任务", removed),
     ]
     cards = node(
         "div",
@@ -1116,7 +1304,11 @@ def dashboard(rows, pending, removed, plugin_id):
         head,
         node("div", "qbar", *pieces),
         node("div", "qlegend", *legend),
-        node("div", "hint", text="累计仅统计此下载器自 v1.3.0 起由插件确认移除的任务。"),
+        node(
+            "div",
+            "hint",
+            text="累计为 v1.3.0 起移除的任务数。文件核验与磁盘净变化见运行记录，硬链接可能不释放空间。",
+        ),
     ]
     if pending:
         detail.append(
@@ -1209,7 +1401,11 @@ def history_view(cfg, warning, reports, plugin_id, rows, pending, removed):
         return panel(*content)
     records = []
     for index, report in enumerate(reports):
-        rows = [node("div", "entry", text=line) for line in report.details]
+        rows = [
+            node("div", "entry", text=line)
+            for line in [*report.disks, report.skipped, *report.details]
+            if line and line != report.error
+        ]
         if report.error:
             rows.insert(0, node("div", "notice danger", text=report.error))
         elif not rows:
