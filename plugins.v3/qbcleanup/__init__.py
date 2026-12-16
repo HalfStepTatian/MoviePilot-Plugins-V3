@@ -62,6 +62,8 @@ class Report(BaseModel):
     submitted: int = 0
     removed: int = 0
     skipped: str = ""
+    free_before: int | None = None
+    free_after: int | None = None
     disks: list[str] = Field(default_factory=list)
     error: str = ""
     details: list[str] = Field(default_factory=list)
@@ -181,16 +183,64 @@ def qb_free(client):
     return None
 
 
-def space_report(before, after):
-    def size(n):
-        return "未知" if n is None else f"{n / 2**30:.2f} GiB"
+def disk_size(n):
+    return "未知" if n is None else f"{n / 2**30:.2f} GiB"
 
-    line = f"qB 默认下载盘可用空间 · 删除前 {size(before)} → 删除后 {size(after)}"
+
+def disk_change(before, after):
     if before is None or after is None:
-        return line + " · 净变化未知"
+        return "净变化未知"
     change = after - before
     delta = f"{change / 2**30:+.2f} GiB" if change == 0 or abs(change) >= 2**30 else f"{change / 2**20:+.3f} MiB"
-    return line + f" · 净变化 {delta}"
+    return f"净变化 {delta}"
+
+
+def space_report(before, after):
+    return f"qB 默认下载盘可用空间 · 删除前 {disk_size(before)} → 删除后 {disk_size(after)} · {disk_change(before, after)}"
+
+
+def notification(plugin_name, report):
+    source = "手动运行" if report.manual else "整理联动" if report.mode == "transfer" else "定时检查"
+    pending = report.submitted - report.removed
+    if report.error or pending:
+        status = "⚠️ 需核对" if report.submitted or "请求失败" in report.error else "未执行"
+    elif report.mode == "preview":
+        status = "仅预览"
+    elif report.removed:
+        status = "✅ 任务已移除"
+    else:
+        status = "无符合任务" if not report.matched else "未执行"
+    title = f"{plugin_name} · {status}"
+    action = {"preview": "仅预览", "task": "保留文件"}.get(report.mode, "含下载文件")
+    result = f"本次删种  {report.removed} 个"
+    if pending:
+        result += f"  ·  待确认 {pending} 个"
+    elif report.mode == "preview":
+        result += f"  ·  命中 {report.matched} 个"
+    lines = [f"{report.downloader} · {source} · {action}", result]
+    free = report.free_after
+    try:
+        service = DownloaderHelper().get_service(name=report.downloader, type_filter="qbittorrent")
+        client = service.instance
+        if not report.disks:
+            free = qb_free(client)
+        rows = read_tasks(client)
+        counts = state_counts(rows)
+        lines.append(f"当前任务  {len(rows)} 个")
+        labels = ("做种", "下载", "暂停/停止", "排队", "其他")
+        lines.append(" · ".join(f"{label} {n}" for i, (label, n) in enumerate(zip(labels, counts)) if i < 2 or n))
+    except Exception as exc:
+        logger.debug(f"通知读取 qB 任务失败（{type(exc).__name__}）")
+        lines.append("当前任务  未知")
+    lines.append(f"默认盘剩余  {disk_size(free)}")
+    if report.disks:
+        change = disk_change(report.free_before, free)
+        lines.append(f"删除前 {disk_size(report.free_before)} · {change}")
+    if report.error:
+        reason = " ".join(report.error.split())
+        lines.append("提示  " + (reason if len(reason) <= 72 else reason[:71] + "…"))
+    lines.append(report.when)
+    return title, "\n".join(lines)
 
 
 def delete_batch(service, report, targets, active):
@@ -253,7 +303,10 @@ def delete_batch(service, report, targets, active):
                 report.details.append(line)
     finally:
         if with_files:
-            line = space_report(before, qb_free(client))
+            if not report.disks:
+                report.free_before = before
+            report.free_after = qb_free(client)
+            line = space_report(before, report.free_after)
             report.disks.append(line)
             logger.info(line)
 
@@ -299,7 +352,7 @@ class QbCleanup(_PluginBase):
     plugin_name = "自用qb删种"
     plugin_desc = "整理成功后延迟清理 qB 任务和下载文件，通过 qB API 读取磁盘空间并通过 MP 通知。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.4.1"
+    plugin_version = "1.4.2"
     plugin_author = "HalfStepTatian"
     author_url = "https://github.com/HalfStepTatian"
     plugin_config_prefix = "qbcleanup_"
@@ -744,34 +797,11 @@ class QbCleanup(_PluginBase):
         except Exception:
             logger.error("自用qb删种：保存运行记录失败。")
         if notify:
-            source = "手动运行" if report.manual else "整理联动" if report.mode == "transfer" else "定时检查"
-            status = (
-                "需核对"
-                if report.submitted and report.error
-                else "未执行"
-                if report.error
-                else "已移除任务"
-                if report.removed
-                else "无操作"
-            )
-            title = f"{self.plugin_name} · {status}"
-            lines = [
-                f"{report.when} · {source}",
-                f"{report.downloader} · {MODES[report.mode]} · {report.timing()}",
-                report.summary(),
-                report.error,
-                report.skipped,
-                *report.disks,
-            ]
-            lines.extend(line for line in report.details if line != report.error)
             try:
-                self.post_message(
-                    mtype=MessageType.Plugin,
-                    title=title,
-                    text="\n".join(filter(None, lines))[:3500],
-                )
-            except Exception:
-                logger.warning("自用qb删种：请检查 MoviePilot 的 MP 通知 通知配置。")
+                title, text = notification(self.plugin_name, report)
+                self.post_message(mtype=MessageType.Plugin, title=title, text=text)
+            except Exception as exc:
+                logger.warning(f"自用qb删种：MP 通知失败（{type(exc).__name__}）。")
 
     def _history(self):
         reports = []
@@ -1132,7 +1162,7 @@ def settings_view(names, latest, version):
             heading("send-outline", "MP 通知"),
             setting(
                 "发送运行报告",
-                "整理联动、手动和定时运行后发送结果，含任务结果与 qB 默认下载盘空间变化。",
+                "显示本次删种数、当前任务和状态、默认盘剩余空间。详细记录见数据页。",
                 "VSwitch",
                 "telegram",
             ),
@@ -1172,12 +1202,10 @@ def settings_view(names, latest, version):
     return panel(node("div", "layout", rail, node("div", "", general, rules, alerts), overview))
 
 
-def dashboard(rows, pending, removed, plugin_id):
+def state_counts(rows):
     counts = [0] * 5
-    names = {}
     for row in rows or []:
         state = row.get("state")
-        names[row.get("hash")] = row.get("name")
         if state in SEEDING:
             counts[0] += 1
         elif state in {"downloading", "forcedDL", "stalledDL", "metaDL", "forcedMetaDL"}:
@@ -1188,6 +1216,12 @@ def dashboard(rows, pending, removed, plugin_id):
             counts[3] += 1
         else:
             counts[4] += 1
+    return counts
+
+
+def dashboard(rows, pending, removed, plugin_id):
+    counts = state_counts(rows)
+    names = {r.get("hash"): r.get("name") for r in rows or []}
     total = len(rows or [])
     metrics = [
         ("database-outline", "当前种子", total if rows is not None else "—"),
