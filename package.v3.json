@@ -3,12 +3,13 @@
     "name": "自用qb删种",
     "description": "按添加时长清理已完成的 qBittorrent 任务，支持预览和 Telegram 通知。",
     "labels": "下载器",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "icon": "Qbittorrent_A.png",
     "author": "HalfStepTatian",
     "level": 1,
     "system_version": ">=3.3.5",
     "history": {
+      "v1.1.1": "加载时记录版本和运行状态，增加预览、批次复查、删除回查和停用日志。设置页显示实际版本。",
       "v1.1.0": "重构三栏配置页，新增实时设置摘要、清理方式选择卡和可展开的运行记录。",
       "v1.0.0": "接入 MP 下载器与 Telegram，支持按添加时间定时清理、手动预览、删除复查及最近十次记录。",
       "v0.1.0": "搭建 V3 插件框架，提供配置开关和状态页。"
