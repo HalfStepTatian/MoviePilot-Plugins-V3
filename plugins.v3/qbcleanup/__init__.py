@@ -7,12 +7,10 @@ from pathlib import Path
 from threading import Lock
 from typing import Literal
 
-from app.chain.storage import StorageChain
-from app.db.oper.transferhistory import TransferHistoryOper
+from app.db.oper.transferpending import TransferPendingOper
 from app.schemas.transfer import TransferInfo
 from app.schemas.types import EventType, MessageType, NotificationChannel
 from app.sdk import scheduler
-from app.sdk.config import settings
 from app.sdk.events import eventmanager
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
@@ -137,7 +135,6 @@ def scan(settings, report, active):
 
 
 SEEDING = {"uploading", "stalledUP", "forcedUP"}
-SAFE_MODES = {"link", "reflink", "copy"}
 
 
 def seeding_task(rows, key):
@@ -148,8 +145,7 @@ def seeding_task(rows, key):
     raise CleanupError("任务已移除、未完成或当前未做种，跳过。")
 
 
-def verify_transfer(service, row, rows, history_id):
-    """按 qB 文件清单和 MP 本地路径映射核对整批视频，拒绝软链接及共享源。"""
+def check_shared_path(row, rows):
     key = row["hash"]
     root = row.get("content_path")
     if not root or not row.get("save_path"):
@@ -161,65 +157,12 @@ def verify_transfer(service, row, rows, history_id):
         if path and (Path(path).is_relative_to(root) or Path(root).is_relative_to(path)):
             raise CleanupError("其他任务共用下载内容，跳过。")
 
-    records = [item for item in TransferHistoryOper().list_by_hash(key) if item.downloader == service.name]
-    if not any(item.id == history_id for item in records):
-        raise CleanupError("本次整理记录不存在。")
-    history = {
-        Path(item.src.removeprefix("local:")): item for item in sorted(records, key=lambda rec: rec.id) if item.src
-    }
-    files = service.instance.get_files(tid=key)
-    if not files:
-        raise CleanupError("读取种子文件列表失败。")
-    extensions = {ext.lower() for ext in settings.RMT_MEDIAEXT}
-    checked = 0
-    content = Path(service.module.normalize_return_path(Path(root), service.name))
-    for entry in files:
-        name = Path(entry["name"])
-        if entry.get("priority") == 0 or name.suffix.lower() not in extensions:
-            continue
-        if name.is_absolute() or ".." in name.parts:
-            raise CleanupError("无法识别文件路径。")
-        source = Path(service.module.normalize_return_path(Path(row["save_path"]) / name, service.name))
-        item = history.get(source)
-        if not item or not item.status or item.mode not in SAFE_MODES or not item.dest:
-            raise CleanupError("存在未成功整理的视频或不支持的整理方式。")
-        if item.src_storage != "local" or not item.dest_storage or not source.is_absolute():
-            raise CleanupError("无法核验下载来源或整理目标。")
-        size = entry.get("size", 0)
-        if size <= 0 or source.stat().st_size != size:
-            raise CleanupError("源文件大小不一致。")
-        dest = Path(item.dest.removeprefix(f"{item.dest_storage}:"))
-        if not dest.is_absolute() or ".." in dest.parts:
-            raise CleanupError("无法识别整理目标路径。")
-        if item.dest_storage == "local":
-            if dest.is_symlink() or not dest.is_file() or dest.stat().st_size != size:
-                raise CleanupError("本地目标缺失、大小不符或为软链接。")
-            if dest.resolve().is_relative_to(content.resolve()) or dest.resolve() == source.resolve():
-                raise CleanupError("目标仍在下载内容中，跳过。")
-        else:
-            if item.mode != "copy":
-                raise CleanupError("网盘仅支持复制整理。")
-            target = StorageChain().get_file_item(storage=item.dest_storage, path=dest)
-            if (
-                not target
-                or target.type != "file"
-                or target.size != size
-                or target.storage != item.dest_storage
-                or not target.path
-                or Path(target.path) != dest
-            ):
-                raise CleanupError("MP 未能确认网盘文件、路径或大小，跳过。")
-        checked += 1
-    if not checked:
-        raise CleanupError("没有可核验的视频文件。")
-    return checked
-
 
 class QbCleanup(_PluginBase):
     plugin_name = "自用qb删种"
     plugin_desc = "按添加时长清理已完成的 qBittorrent 任务，支持预览和 Telegram 通知。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.2.0"
+    plugin_version = "1.2.1"
     plugin_author = "HalfStepTatian"
     author_url = "https://github.com/HalfStepTatian"
     plugin_config_prefix = "qbcleanup_"
@@ -261,7 +204,7 @@ class QbCleanup(_PluginBase):
         with self._queue_lock:
             self._settings = Settings()
             pending, self._pending = self._pending, {}
-        for key, (token, _, _) in pending.items():
+        for key, (token, _) in pending.items():
             scheduler.remove_plugin_once_job(self.__class__.__name__, f"transfer_{key}_{token}")
 
     def get_state(self):
@@ -295,24 +238,22 @@ class QbCleanup(_PluginBase):
                 info = TransferInfo.model_validate(info) if info.get("success") is True else None
             except ValidationError:
                 info = None
-        history_id = data.get("transfer_history_id")
         with self._queue_lock:
             if cfg is not self._settings:
                 return
             self._pending.pop(key, None)
             if (
                 event.event_type != EventType.TransferComplete
-                or not history_id
                 or not isinstance(info, TransferInfo)
                 or not info.success
                 or info.overwrite_skipped
                 or info.fail_list
-                or (info.transfer_type and info.transfer_type not in SAFE_MODES)
+                or info.transfer_type in {"softlink", "symlink"}
             ):
                 logger.info(f"整理联动 {key[:8]}：整理失败或方式不支持，取消清理。")
                 return
             token = time.monotonic_ns()
-            self._pending[key] = (token, history_id, int(time.time()))
+            self._pending[key] = (token, int(time.time()))
         scheduled = scheduler.add_plugin_once_job(
             self.__class__.__name__,
             f"transfer_{key}_{token}",
@@ -327,7 +268,7 @@ class QbCleanup(_PluginBase):
                     self._pending.pop(key)
             logger.warning("整理联动调度失败，本次跳过。")
         else:
-            logger.info(f"整理联动 {key[:8]}：60 秒后复查做种状态和整理文件。")
+            logger.info(f"整理联动 {key[:8]}：MP 整理成功，60 秒后检查做种状态。")
 
     def finish_transfer(self, key, token):
         with self._lock:
@@ -350,9 +291,12 @@ class QbCleanup(_PluginBase):
                 rows = read_tasks(client)
                 report.total = 1
                 row = seeding_task(rows, key)
-                if row["added_on"] >= pending[2]:
+                if row["added_on"] >= pending[1]:
                     raise CleanupError("任务添加时间过晚，可能已重新添加。")
-                count = verify_transfer(service, row, rows, pending[1])
+                check_shared_path(row, rows)
+                # MP 按文件发送事件。同一种子尚有未完成或失败的整理任务时不删除。
+                if TransferPendingOper().has_torrent_tasks(download_hash=key, downloader=cfg.downloader):
+                    raise CleanupError("MP 仍有整理中或失败的任务，取消删除。")
                 current = seeding_task(read_tasks(client, [key]), key)
                 if any(
                     current.get(field) != row.get(field) for field in ("added_on", "content_path", "save_path")
@@ -367,7 +311,7 @@ class QbCleanup(_PluginBase):
                     raise CleanupError("删除请求失败。")
                 report.submitted = 1
                 report.removed = int(not any(r.get("hash") == key for r in read_tasks(client, [key])))
-                report.details = [f"核验 {count} 个视频 · {describe(row, int(time.time()))}"]
+                report.details = [f"MP 整理成功 · {describe(row, int(time.time()))}"]
             except CleanupError as error:
                 report.error = str(error)
             except Exception as error:
@@ -692,7 +636,7 @@ def settings_view(names, latest, version):
             node(
                 "div",
                 "notice danger",
-                text="将删除 qB 任务和下载文件，支持本地复制、硬链接、写时复制及可核验的网盘复制。整季视频全部核验后才执行。",
+                text="MP 报告整理成功后等待 60 秒，仍在做种才删除 qB 任务和下载文件。整理失败或未完成不删，不查询网盘。",
                 show="model.after_transfer",
             ),
             node(
