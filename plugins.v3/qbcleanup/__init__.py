@@ -20,9 +20,11 @@ from app.sdk.services import DownloaderHelper
 from pydantic import BaseModel, Field, ValidationError
 
 MODES = {"preview": "仅预览", "task": "仅删除任务", "files": "删除任务和下载文件", "transfer": "整理后删种及文件"}
-# 整理联动（含历史补清）只删仍在做种的任务。按时长清理沿用更宽的已完成状态。
+# qB 的活动上限会让已完成任务进入 queuedUP。整理联动允许排队做种，状态统计单列。
 SEEDING = {"uploading", "stalledUP", "forcedUP"}
-COMPLETE = SEEDING | {"queuedUP", "pausedUP", "stoppedUP"}
+TRANSFER_STATES = SEEDING | {"queuedUP"}
+COMPLETE = TRANSFER_STATES | {"pausedUP", "stoppedUP"}
+STATE_LABELS = ("做种", "下载", "暂停/停止", "排队做种", "排队下载", "其他")
 HASH = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
 
 
@@ -45,7 +47,7 @@ class RunRequest(BaseModel):
     def from_settings(cls, cfg):
         return cls(
             downloader=cfg.downloader,
-            mode="transfer_history" if cfg.after_transfer else cfg.mode,
+            mode="transfer_history_queued_up" if cfg.after_transfer else cfg.mode,
             minutes=0 if cfg.after_transfer else cfg.minutes,
         )
 
@@ -99,7 +101,8 @@ def candidates(rows, minutes, now):
 def describe(row, now):
     hours, minutes = divmod((now - row["added_on"]) // 60, 60)
     name = " ".join(str(row.get("name") or "未命名").split())[:100]
-    return f"{name} · {row['state']} · 已添加 {hours}时{minutes}分 · 分享率 {row.get('ratio', '—')}"
+    state = "排队做种 (queuedUP)" if row["state"] == "queuedUP" else row["state"]
+    return f"{name} · {state} · 已添加 {hours}时{minutes}分 · 分享率 {row.get('ratio', '—')}"
 
 
 class ActionResult(BaseModel):
@@ -167,7 +170,7 @@ def seeding_task(rows, key):
         raise CleanupError(
             f"尚未完成 · {state} · 进度 {row.get('progress')} · 剩余 {row.get('amount_left')} 字节。"
         )
-    if state not in SEEDING:
+    if state not in TRANSFER_STATES:
         raise CleanupError(f"当前未做种 · qB 状态 {state}，跳过。")
     if row.get("added_on", 0) <= 0:
         raise CleanupError("缺少有效添加时间。")
@@ -231,8 +234,9 @@ def notification(plugin_name, report):
         rows = read_tasks(client)
         counts = state_counts(rows)
         lines.append(f"当前任务  {len(rows)} 个")
-        labels = ("做种", "下载", "暂停/停止", "排队", "其他")
-        lines.append(" · ".join(f"{label} {n}" for i, (label, n) in enumerate(zip(labels, counts)) if i < 2 or n))
+        lines.append(
+            " · ".join(f"{label} {n}" for i, (label, n) in enumerate(zip(STATE_LABELS, counts)) if i < 2 or n)
+        )
     except Exception as exc:
         logger.debug(f"通知读取 qB 任务失败（{type(exc).__name__}）")
         lines.append("当前任务  未知")
@@ -267,7 +271,7 @@ def delete_batch(service, report, targets, active):
             if any(
                 new.get(k) != row.get(k)
                 for k in ("added_on", "content_path", "save_path", "progress", "amount_left", "name")
-            ) or new.get("state") not in (SEEDING if report.mode == "transfer" else COMPLETE):
+            ) or new.get("state") not in (TRANSFER_STATES if report.mode == "transfer" else COMPLETE):
                 raise CleanupError("任务或状态已变化。")
             if with_files:
                 check_shared_path(new, fresh)
@@ -357,7 +361,7 @@ class QbCleanup(_PluginBase):
     plugin_name = "自用qb删种"
     plugin_desc = "整理成功后延迟清理 qB 任务和下载文件，通过 qB API 读取磁盘空间并通过 MP 通知。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.4.3"
+    plugin_version = "1.4.4"
     plugin_author = "HalfStepTatian"
     author_url = "https://github.com/HalfStepTatian"
     plugin_config_prefix = "qbcleanup_"
@@ -514,7 +518,7 @@ class QbCleanup(_PluginBase):
         due = datetime.fromtimestamp(time.time() + 60).strftime("%H:%M:%S")
         action = "重新计时" if previous else "监听到新事件"
         logger.info(
-            f"【{action}】{tag} · MP 整理成功，将在 60 秒后（{due}）复查，仍在做种且整理无失败时执行删种及文件删除。"
+            f"【{action}】{tag} · MP 整理成功，将在 60 秒后（{due}）复查，下载完成、做种中或排队做种且整理无失败时删除任务及文件。"
         )
 
     def finish_transfer(self, key, token, manual=False):
@@ -539,7 +543,7 @@ class QbCleanup(_PluginBase):
                 client = service.instance
                 rows = read_tasks(client)
                 report.total = 1
-                logger.info(f"【到期复查】{key[:8]} · 检查做种状态和 MP 整理结果。")
+                logger.info(f"【到期复查】{key[:8]} · 检查下载完成度、做种或排队做种状态和 MP 整理结果。")
                 report.details = [f"整理事件 · {key[:8]}"]
                 row = seeding_task(rows, key)
                 report.details = [describe(row, int(time.time()))]
@@ -1176,7 +1180,7 @@ def settings_view(names, latest, version):
             node(
                 "div",
                 "notice danger",
-                text="MP 报告整理成功后等待 60 秒，仍在做种才删除 qB 任务和下载文件。整理失败或未完成时跳过。仅调用 qB API，不读取本地文件。",
+                text="MP 报告整理成功后等待 60 秒，仅删除已下载完成且正在做种或排队做种的任务及文件。整理失败、排队下载或已暂停时跳过。仅调用 qB API，不读取本地文件。",
                 show="model.after_transfer",
             ),
             node(
@@ -1309,7 +1313,7 @@ def settings_view(names, latest, version):
 
 
 def state_counts(rows):
-    counts = [0] * 5
+    counts = [0] * len(STATE_LABELS)
     for row in rows or []:
         state = row.get("state")
         if state in SEEDING:
@@ -1318,10 +1322,12 @@ def state_counts(rows):
             counts[1] += 1
         elif state in {"pausedUP", "pausedDL", "stoppedUP", "stoppedDL"}:
             counts[2] += 1
-        elif state in {"queuedUP", "queuedDL"}:
+        elif state == "queuedUP":
             counts[3] += 1
-        else:
+        elif state == "queuedDL":
             counts[4] += 1
+        else:
+            counts[5] += 1
     return counts
 
 
@@ -1357,9 +1363,9 @@ def dashboard(rows, pending, removed, plugin_id):
     pieces = []
     legend = []
     for title, n, color in zip(
-        ("做种", "下载", "暂停 / 停止", "排队", "其他"),
+        STATE_LABELS,
         counts,
-        ("#15b69a", "#8271ef", "#9ca4b8", "#f3a63b", "#e57888"),
+        ("#15b69a", "#8271ef", "#9ca4b8", "#f3a63b", "#429ae3", "#e57888"),
     ):
         if n:
             pieces.append(node("span", style=f"flex:{n};background:{color}"))
@@ -1447,7 +1453,7 @@ def history_view(cfg, warning, reports, plugin_id, rows, pending, removed):
         }
         if cfg.after_transfer or cfg.mode != "preview":
             scope = (
-                "将删除仍在做种的任务和下载文件，包括监听前的旧任务。只处理 MP 整理成功已满 60 秒的任务，失败、未完成或没有成功记录的跳过。"
+                "将删除已完成且正在做种或排队做种的任务和下载文件，包括监听前的旧任务。只处理 MP 整理成功已满 60 秒的任务，失败、未完成或没有成功记录的跳过。"
                 if cfg.after_transfer
                 else f"处理已完成且添加满 {cfg.minutes} 分钟的任务，{MODES[cfg.mode]}。本次按时长筛选，不检查整理结果。"
             )
