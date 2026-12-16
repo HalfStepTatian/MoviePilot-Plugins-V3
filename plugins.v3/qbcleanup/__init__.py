@@ -124,7 +124,7 @@ class QbCleanup(_PluginBase):
     plugin_name = "自用qb删种"
     plugin_desc = "按添加时长清理已完成的 qBittorrent 任务，支持预览和 Telegram 通知。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     plugin_author = "HalfStepTatian"
     author_url = "https://github.com/HalfStepTatian"
     plugin_config_prefix = "qbcleanup_"
@@ -248,177 +248,388 @@ class QbCleanup(_PluginBase):
             except Exception:
                 logger.warning("自用qb删种：请检查 MoviePilot 的 Telegram 通知配置。")
 
-    def get_form(self):
-        names = [name for name, cfg in DownloaderHelper().get_configs().items() if cfg.type == "qbittorrent"]
-        defaults = Settings().model_dump()
-
-        def field(kind, model, label, **props):
-            return {"component": kind, "props": {"model": model, "label": label, **props}}
-
-        def row(*fields):
-            return {
-                "component": "VRow",
-                "props": {"dense": True},
-                "content": [
-                    {"component": "VCol", "props": {"cols": 12, "md": 12 // len(fields)}, "content": [item]}
-                    for item in fields
-                ],
-            }
-
-        controls = [
-            row(
-                field("VSwitch", "enabled", "启用定时清理", color="primary"),
-                field("VSwitch", "telegram", "Telegram 通知", color="primary"),
-            ),
-            row(
-                field("VSelect", "downloader", "qBittorrent 下载器", items=names),
-                field(
-                    "VSelect",
-                    "mode",
-                    "定时清理方式",
-                    items=[{"title": title, "value": key} for key, title in MODES.items()],
-                ),
-            ),
-            row(
-                field("VTextField", "minutes", "添加满多少分钟", type="number", min=1, max=525600),
-                field("VTextField", "interval", "每隔多少分钟检查", type="number", min=1, max=10080),
-            ),
-            {
-                "component": "VAlert",
-                "props": {
-                    "variant": "tonal",
-                    "type": "warning",
-                    "show": "model.mode === 'files'",
-                    "text": "删除下载文件会影响共用这些文件的其他任务。请先预览清单。",
-                },
-            },
-            {
-                "component": "VAlert",
-                "props": {
-                    "variant": "tonal",
-                    "type": "info",
-                    "text": "只处理已完成的任务，从添加时间起算。保存后，在详情页点击「立即预览」查看候选任务。定时运行可通过 MP 的 Telegram 渠道发送报告。",
-                },
-            },
-        ]
-        if not names:
-            controls.insert(
-                0,
-                {
-                    "component": "VAlert",
-                    "props": {"type": "info", "text": "请先在 MoviePilot 的下载器设置中启用 qBittorrent。"},
-                },
-            )
-        return [{"component": "VForm", "content": controls}], defaults
-
-    def get_page(self):
-        cfg = self._settings
-        status = f"每 {cfg.interval} 分钟检查 · {MODES[cfg.mode]}" if self.get_state() else "定时清理已关闭"
-        page = [
-            {
-                "component": "VAlert",
-                "props": {
-                    "type": "warning" if self._warning or (self.get_state() and cfg.mode == "files") else "info",
-                    "variant": "tonal",
-                    "title": status,
-                    "text": self._warning
-                    or f"{cfg.downloader or '未选择下载器'} · 添加满 {cfg.minutes} 分钟且已完成",
-                },
-            }
-        ]
-        if cfg.downloader:
-            page.append(
-                {
-                    "component": "VBtn",
-                    "text": "立即预览",
-                    "props": {
-                        "color": "primary",
-                        "variant": "tonal",
-                        "class": "my-3",
-                        "prepend-icon": "mdi-eye-outline",
-                    },
-                    "events": {"click": {"api": f"plugin/{self.__class__.__name__}/preview", "method": "post"}},
-                }
-            )
-        history = self.get_data("runs") or []
-        if not history:
-            page.append(
-                {"component": "VCardText", "text": "暂无记录。预览只读取任务，即使定时清理已关闭也可以使用。"}
-            )
-            return page
-        for index, item in enumerate(history):
+    def _history(self):
+        reports = []
+        for entry in self.get_data("runs") or []:
             try:
-                report = Report.model_validate(item)
+                reports.append(Report.model_validate(entry))
             except ValidationError:
                 continue
-            mode = MODES.get(report.mode, report.mode)
-            title = f"{report.when} · {mode} · {report.downloader} · 满 {report.minutes} 分钟"
-            if index == 0:
-                metrics = [("扫描任务", report.total), ("符合条件", report.matched)]
-                if report.mode != "preview":
-                    metrics.extend([("确认移除", report.removed), ("待确认", report.submitted - report.removed)])
-                page.append(
-                    {
-                        "component": "VRow",
-                        "props": {"dense": True},
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 6, "md": 12 // len(metrics)},
-                                "content": [
-                                    {
-                                        "component": "VCard",
-                                        "props": {"variant": "tonal", "class": "pa-3"},
-                                        "content": [
-                                            {
-                                                "component": "div",
-                                                "props": {"class": "text-caption"},
-                                                "text": label,
-                                            },
-                                            {
-                                                "component": "div",
-                                                "props": {"class": "text-h5"},
-                                                "text": str(count),
-                                            },
-                                        ],
-                                    }
-                                ],
-                            }
-                            for label, count in metrics
-                        ],
-                    }
+        return reports
+
+    def get_form(self):
+        names = [name for name, cfg in DownloaderHelper().get_configs().items() if cfg.type == "qbittorrent"]
+        reports = self._history()
+        defaults = {**Settings().model_dump(), "section": "general"}
+        return settings_view(names, reports[0] if reports else None), defaults
+
+    def get_page(self):
+        return history_view(self._settings, self._warning, self._history(), self.__class__.__name__)
+
+
+# Keep styles local to the two host dialogs, including when both are mounted.
+STYLE = """
+.qbc {
+  --line: rgba(var(--v-theme-on-surface), .12);
+  --muted: rgba(var(--v-theme-on-surface), .66);
+  --accent: #8251e9;
+  --tint: rgba(143, 94, 245, .12);
+  container: qbpanel / inline-size;
+  color: rgb(var(--v-theme-on-surface));
+  font-size: 14px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.v-theme--dark .qbc { --accent: #bc9aff; --tint: rgba(165, 121, 255, .17); }
+.qbc .layout {display:grid; grid-template-columns:148px minmax(0,1fr) 208px; gap:18px}
+.qbc .rail {border-inline-end:1px solid var(--line); padding-inline-end:14px; display:flex; flex-direction:column; gap:7px}
+.qbc .caption {color:var(--muted); font-size:12px; font-weight:600; margin:5px 9px 9px}
+.qbc .navbtn,.qbc .choice {
+  display:flex; align-items:center; gap:10px; text-align:start; color:inherit;
+  border:1px solid transparent; border-radius:12px; font-size:14px; font-weight:600;
+  position:relative; padding:13px 12px; cursor:pointer; transition:background .15s;
+}
+.qbc .navbtn:hover,.qbc .choice:hover {background:var(--tint)}
+.qbc button[aria-pressed="true"] {background:var(--tint); border-color:rgba(142,93,246,.36); color:var(--accent)}
+.qbc .navbtn[aria-pressed="true"]::before {
+  content:''; position:absolute; inset-inline-start:0; height:55%; width:3px; border-radius:4px; background:var(--accent)
+}
+.qbc .intro,.qbc .pair,.qbc .heading,.qbc .metric,.qbc .titlebar {display:flex; align-items:center; gap:9px}
+.qbc .intro {align-items:flex-start; margin:0 0 15px}
+.qbc .heading,.qbc .intro b,.qbc .metric b {font-size:16px; font-weight:650}
+.qbc .heading .v-icon,.qbc .intro .v-icon,.qbc .metric .v-icon {color:var(--accent)}
+.qbc .hint {color:var(--muted); font-size:12px; font-weight:400; line-height:1.6; margin-top:3px; overflow-wrap:anywhere}
+.qbc .box {border:1px solid var(--line); border-radius:17px; padding:0 16px; min-width:0}
+.qbc .layout .box+.box {margin-top:14px}
+.qbc .heading {padding:15px 0 11px; font-size:15px}
+.qbc .pair {justify-content:space-between; padding:13px 0; border-top:1px solid var(--line)}
+.qbc .pair>div:first-child {min-width:0}
+.qbc .pair .v-input {flex:0 0 42%; min-width:0; max-width:210px; font-size:14px}
+.qbc .pair .v-switch {flex:0 0 auto}
+.qbc .v-field {border-radius:13px; font-size:14px}
+.qbc .v-field__input {font-size:14px}
+.qbc .pair .v-selection-control {justify-content:flex-end}
+.qbc .overview {padding:0 16px 16px; box-shadow:0 4px 16px rgba(30,22,60,.045)}
+.qbc .overview .heading {font-size:16px}
+.qbc .overview .heading:not(:first-child) {border-top:1px solid var(--line); margin-top:14px}
+.qbc .datum {display:grid; grid-template-columns:17px auto minmax(0,1fr); align-items:center; gap:7px; padding:9px 0; font-size:13px; color:var(--muted)}
+.qbc .datum b {text-align:end; color:rgb(var(--v-theme-on-surface)); overflow-wrap:anywhere}
+.qbc [data-value]::after {content:attr(data-value)}
+.qbc .about {margin-top:auto; padding:12px; border:1px solid var(--line); border-radius:13px; font-size:13px}
+.qbc .choice {width:100%; padding:15px 12px; margin-bottom:12px; border-color:var(--line)}
+.qbc .choice::after {content:''; flex:none; margin-inline-start:auto; width:16px; height:16px; border-radius:50%; border:1px solid var(--muted)}
+.qbc .choice[aria-pressed="true"]::after {border:5px solid var(--accent)}
+.qbc .notice {margin-top:14px; border-radius:12px; padding:12px 15px; font-size:13px; background:var(--tint)}
+.qbc .danger {background:rgba(241,88,69,.11); border-inline-start:3px solid #ec614e}
+.qbc .titlebar {justify-content:space-between; flex-wrap:wrap; margin-bottom:16px}
+.qbc .titlebar .intro {margin:0}
+.qbc .metrics {display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-bottom:18px}
+.qbc .metric {padding:17px; gap:14px}
+.qbc .metric .v-icon {background:var(--tint); width:40px; height:40px; border-radius:12px}
+.qbc .metric b {font-size:23px; line-height:1.2}
+.qbc summary {cursor:pointer; padding:14px 0; display:flex; align-items:center; gap:12px; flex-wrap:wrap; list-style:none}
+.qbc summary::-webkit-details-marker {display:none}
+.qbc details {border-top:1px solid var(--line)}
+.qbc details[open] summary .chevron {transform:rotate(180deg)}
+.qbc .badge {background:var(--tint); color:var(--accent); padding:4px 9px; border-radius:8px; font-size:12px; font-weight:600}
+.qbc .runinfo {margin-inline-start:auto; font-size:13px; color:var(--muted)}
+.qbc .entries {padding:0 0 12px}
+.qbc .entry {padding:10px 12px; border-radius:8px; font-size:13px; overflow-wrap:anywhere}
+.qbc .entry:nth-child(odd) {background:rgba(var(--v-theme-on-surface),.045)}
+@container qbpanel (max-width: 810px) {
+  .qbc .layout {grid-template-columns:minmax(0,1fr) 195px; gap:14px}
+  .qbc .rail {flex-direction:row; grid-column:1/-1; border:none; padding:0}
+  .qbc .rail .caption,.qbc .about {display:none}
+  .qbc .navbtn {flex:1; justify-content:center; padding:10px 3px; gap:5px; font-size:13px}
+  .qbc .metrics {grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@container qbpanel (max-width: 620px) {
+  .qbc .layout {grid-template-columns:minmax(0,1fr)}
+  .qbc .navbtn {flex-direction:column}
+  .qbc .box {padding-inline:13px}
+  .qbc .overview {padding-bottom:10px}
+  .qbc .datum {padding:6px 0}
+  .qbc .metric {padding:12px; gap:8px}
+  .qbc .metric .v-icon {width:30px; height:30px}
+  .qbc .runinfo {order:3; width:100%}
+  .qbc .chevron {margin-inline-start:auto}
+  .qbc .pair:has(.v-select) {flex-wrap:wrap}
+  .qbc .pair .v-select {flex-basis:100%; max-width:none}
+}
+@container qbpanel (max-width: 340px) {
+  .qbc .metric .v-icon {display:none}
+  .qbc .navbtn {font-size:12px}
+  .qbc .pair:has(.v-text-field) {flex-wrap:wrap}
+  .qbc .pair .v-text-field {flex-basis:100%; max-width:none}
+}
+"""
+
+
+def node(tag, css="", *children, text="", **props):
+    if css:
+        props["class"] = css
+    result = {"component": tag, "props": props}
+    if children:
+        result["content"] = list(children)
+    if text:
+        result["text"] = str(text)
+    return result
+
+
+def icon(name, size=19, css=""):
+    return node("VIcon", css, text=f"mdi-{name}", size=size)
+
+
+def label(title, hint):
+    return node("div", "", node("b", text=title), node("div", "hint", text=hint))
+
+
+def intro(symbol, title, hint):
+    return node("div", "intro", icon(symbol, 23), label(title, hint))
+
+
+def heading(symbol, title):
+    return node("div", "heading", icon(symbol), node("span", text=title))
+
+
+def panel(*children):
+    return [node("div", "qbc", node("style", text=STYLE), *children)]
+
+
+def setting(title, hint, component, key, **options):
+    control = node(
+        component,
+        model=key,
+        density="compact",
+        **{"aria-label": title, "hide-details": True, "color": "#8956ed", **options},
+    )
+    return node("div", "pair", label(title, hint), control)
+
+
+def minutes_field(title, hint, key, maximum):
+    return setting(
+        title,
+        hint,
+        "VTextField",
+        key,
+        type="number",
+        min=1,
+        max=maximum,
+        step=1,
+        suffix="分钟",
+        variant="outlined",
+    )
+
+
+def action(css, symbol, caption, key, value, hint=None):
+    # FormRender evaluates only these fixed expressions; downloader names stay in the data model.
+    button = node(
+        "button",
+        css,
+        icon(symbol),
+        label(caption, hint) if hint else node("span", text=caption),
+        type="button",
+        onClick=f"() => {{ model.{key} = '{value}' }}",
+    )
+    button["props"]["aria-pressed"] = "{{ model." + key + " === '" + value + "' }}"
+    return button
+
+
+def datum(symbol, caption, value):
+    if isinstance(value, str) and value.startswith("{{"):
+        content = node("b", **{"data-value": value})
+    else:
+        content = node("b", text=str(value))
+    return node("div", "datum", icon(symbol, 16), node("span", text=caption), content)
+
+
+def settings_view(names, latest):
+    rail = node(
+        "nav",
+        "rail",
+        node("div", "caption", text="插件设置"),
+        action("navbtn", "tune-variant", "全局运行", "section", "general"),
+        action("navbtn", "delete-sweep-outline", "清理规则", "section", "rules"),
+        action("navbtn", "bell-outline", "消息通知", "section", "alerts"),
+        node(
+            "div",
+            "about",
+            node("b", text="自用qb删种"),
+            node("div", "hint", text="保存设置后，可在数据页预览符合条件的任务。"),
+        ),
+    )
+    general = node(
+        "div",
+        "",
+        intro("tune-variant", "全局运行", "管理下载器、运行开关和检查周期"),
+        node(
+            "div",
+            "box",
+            heading("power", "运行状态"),
+            setting("启用定时清理", "按下方设置的间隔检查任务", "VSwitch", "enabled"),
+            setting("发送通知", "通过 Telegram 发送定时运行报告", "VSwitch", "telegram"),
+            setting(
+                "下载器",
+                "仅检查选中的 qBittorrent 实例" if names else "请先在 MP 中启用 qBittorrent",
+                "VSelect",
+                "downloader",
+                items=names,
+                placeholder="选择下载器",
+                variant="outlined",
+            ),
+        ),
+        node(
+            "div",
+            "box",
+            heading("clock-outline", "时间设置"),
+            minutes_field("检查间隔", "两次自动检查之间的时间", "interval", 10080),
+            minutes_field("保留时长", "从任务添加到下载器时开始计算", "minutes", 525600),
+        ),
+        show="!['rules','alerts'].includes(model.section)",
+    )
+    rules = node(
+        "div",
+        "",
+        intro("delete-sweep-outline", "清理规则", "仅处理已完成、剩余字节为零且达到保留时长的任务"),
+        node(
+            "div",
+            "box",
+            heading("filter-outline", "定时清理方式"),
+            action("choice", "eye-outline", MODES["preview"], "mode", "preview", "列出命中任务，保留任务和文件。"),
+            action(
+                "choice",
+                "playlist-remove",
+                MODES["task"],
+                "mode",
+                "task",
+                "从 qBittorrent 移除任务，保留下载文件。",
+            ),
+            action(
+                "choice", "delete-outline", MODES["files"], "mode", "files", "请求 qBittorrent 同时删除下载内容。"
+            ),
+        ),
+        node(
+            "div",
+            "notice danger",
+            text="删除文件可能影响共用这些文件的其他任务。保存前请核对下载器和保留时长。",
+            show="model.mode === 'files'",
+        ),
+        node(
+            "div",
+            "notice",
+            text="下载中、校验中、移动中或状态异常的任务会跳过。删除前会再次核对完成状态与添加时间。",
+        ),
+        show="model.section === 'rules'",
+    )
+    alerts = node(
+        "div",
+        "",
+        intro("bell-outline", "消息通知", "使用 MoviePilot 已配置的 Telegram 渠道"),
+        node(
+            "div",
+            "box",
+            heading("send-outline", "Telegram"),
+            setting("发送运行报告", "每次定时检查后发送，包括无匹配和执行失败的情况。", "VSwitch", "telegram"),
+            node("div", "pair", label("报告内容", "下载器、清理方式、扫描与命中数量，以及最多 20 条任务明细。")),
+        ),
+        node("div", "notice", text="接收人和代理沿用 MP 通知设置。手动预览只更新运行记录。"),
+        show="model.section === 'alerts'",
+    )
+    overview = node(
+        "aside",
+        "box overview",
+        heading("clock-outline", "运行节奏"),
+        datum("power", "定时清理", "{{ model.enabled ? '已开启' : '已关闭' }}"),
+        datum("timer-outline", "检查间隔", "{{ model.interval ? model.interval + ' 分钟' : '待填写' }}"),
+        datum("history", "保留时长", "{{ model.minutes ? model.minutes + ' 分钟' : '待填写' }}"),
+        datum(
+            "shield-check-outline",
+            "清理方式",
+            "{{ model.mode === 'files' ? '含文件' : model.mode === 'task' ? '仅任务' : '仅预览' }}",
+        ),
+        datum("bell-outline", "通知", "{{ model.telegram ? 'Telegram' : '已关闭' }}"),
+        heading("chart-box-outline", "最近运行"),
+        datum("magnify", "已扫描", latest.total if latest else "—"),
+        datum("filter-outline", "符合条件", latest.matched if latest else "—"),
+        datum("delete-outline", "确认移除", latest.removed if latest else "—"),
+        node("div", "hint", text=latest.when if latest else "暂无运行记录"),
+    )
+    return panel(node("div", "layout", rail, node("div", "", general, rules, alerts), overview))
+
+
+def history_view(cfg, warning, reports, plugin_id):
+    status = f"每 {cfg.interval} 分钟检查" if cfg.enabled and cfg.downloader else "定时清理已关闭"
+    controls = [
+        intro(
+            "chart-box-outline",
+            "运行概况",
+            f"{cfg.downloader or '未选择下载器'} · {status} · 保留 {cfg.minutes} 分钟 · {MODES[cfg.mode]}",
+        )
+    ]
+    if cfg.downloader:
+        button = node(
+            "VBtn",
+            text="立即预览",
+            color="#8050e2",
+            variant="flat",
+            rounded="lg",
+            **{"prepend-icon": "mdi-eye-outline"},
+        )
+        button["events"] = {"click": {"api": f"plugin/{plugin_id}/preview", "method": "post"}}
+        controls.append(button)
+    content = [node("div", "titlebar", *controls)]
+    if warning:
+        content.append(node("div", "notice danger", text=warning))
+    if not reports:
+        content.append(node("div", "notice", text="暂无运行记录。选择下载器并保存后，即可预览候选任务。"))
+        return panel(*content)
+    latest = reports[0]
+    metrics = [
+        ("magnify", "扫描任务", latest.total),
+        ("filter-outline", "符合条件", latest.matched),
+        ("check-circle-outline", "确认移除", latest.removed),
+        ("clock-outline", "待确认", latest.submitted - latest.removed),
+    ]
+    content.append(
+        node(
+            "div",
+            "metrics",
+            *[
+                node("div", "box metric", icon(symbol, 21), label(str(count), caption))
+                for symbol, caption, count in metrics
+            ],
+        )
+    )
+    records = []
+    for index, report in enumerate(reports):
+        rows = [node("div", "entry", text=line) for line in report.details]
+        if report.error:
+            rows.insert(0, node("div", "notice danger", text=report.error))
+        elif not rows:
+            rows.append(
+                node(
+                    "div",
+                    "entry",
+                    text="本次没有符合条件的任务。" if not report.matched else "复查后未提交删除请求。",
                 )
-            page.append(
-                {
-                    "component": "VListItem",
-                    "props": {
-                        "title": title,
-                        "subtitle": report.summary() if index else "最近一次运行",
-                        "class": "mt-3",
-                    },
-                }
             )
-            if report.error:
-                page.append(
-                    {
-                        "component": "VAlert",
-                        "props": {
-                            "type": "error",
-                            "variant": "tonal",
-                            "text": report.error,
-                        },
-                    }
-                )
-            if index == 0 and report.details:
-                page.append({"component": "VCardText", "text": "最近一次任务明细（最多显示 20 条）"})
-                page.extend(
-                    {
-                        "component": "VListItem",
-                        "props": {"density": "compact"},
-                        "content": [
-                            {"component": "div", "props": {"class": "text-body-2 text-break"}, "text": line}
-                        ],
-                    }
-                    for line in report.details
-                )
-        return page
+        if len(report.details) == 20:
+            rows.append(node("div", "hint", text="每次运行最多展示 20 条明细。"))
+        records.append(
+            node(
+                "details",
+                "",
+                node(
+                    "summary",
+                    "",
+                    node("span", "badge", text=MODES.get(report.mode, report.mode)),
+                    label(report.when, f"{report.downloader} · 保留 {report.minutes} 分钟"),
+                    node("span", "runinfo", text=report.summary()),
+                    icon("chevron-down", 18, "chevron"),
+                ),
+                node("div", "entries", *rows),
+                **({"open": True} if not index else {}),
+            )
+        )
+    content.append(node("div", "box", heading("history", "运行记录"), *records))
+    return panel(*content)
