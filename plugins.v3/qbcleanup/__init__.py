@@ -212,7 +212,7 @@ class QbCleanup(_PluginBase):
     plugin_name = "自用qb删种"
     plugin_desc = "按添加时长清理已完成的 qBittorrent 任务，支持预览和 Telegram 通知。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.2.4"
+    plugin_version = "1.3.0"
     plugin_author = "HalfStepTatian"
     author_url = "https://github.com/HalfStepTatian"
     plugin_config_prefix = "qbcleanup_"
@@ -302,6 +302,10 @@ class QbCleanup(_PluginBase):
             return
         if not isinstance(key, str) or not HASH.fullmatch(key):
             return
+        item = data.get("fileitem")
+        source = item.get("path") if isinstance(item, dict) else getattr(item, "path", None)
+        name = Path(str(source)).name if source else ""
+        tag = f"{key[:8]} · {' '.join(name.split())[:100]}" if name else key[:8]
         info = data.get("transferinfo")
         if isinstance(info, dict):
             try:
@@ -331,7 +335,8 @@ class QbCleanup(_PluginBase):
         if previous:
             self._cancel_transfer(key, previous[0])
         if not valid:
-            logger.info(f"整理联动 {key[:8]}：整理失败或方式不支持，取消清理。")
+            reason = "整理失败" if event.event_type == EventType.TransferFailed else "整理未完整成功或为软链接"
+            logger.warning(f"【取消删种】{tag} · {reason}，保留任务和文件。")
             return
         with self._queue_lock:
             if self._pending.get(key, (None,))[0] != token:
@@ -357,7 +362,11 @@ class QbCleanup(_PluginBase):
             if not scheduled:
                 logger.warning(f"整理联动 {key[:8]}：调度失败，本次跳过。")
             return
-        logger.info(f"整理联动 {key[:8]}：MP 整理成功，60 秒后检查做种状态。")
+        due = datetime.fromtimestamp(time.time() + 60).strftime("%H:%M:%S")
+        action = "重新计时" if previous else "监听到新事件"
+        logger.info(
+            f"【{action}】{tag} · MP 整理成功，将在 60 秒后（{due}）复查，仍在做种且整理无失败时执行删种及文件删除。"
+        )
 
     def finish_transfer(self, key, token, manual=False):
         with self._lock:
@@ -381,6 +390,7 @@ class QbCleanup(_PluginBase):
                 client = service.instance
                 rows = read_tasks(client)
                 report.total = 1
+                logger.info(f"【到期复查】{key[:8]} · 检查做种状态和 MP 整理结果。")
                 row = seeding_task(rows, key)
                 if row["added_on"] >= pending[1]:
                     raise CleanupError("任务添加时间过晚，可能已重新添加。")
@@ -411,13 +421,28 @@ class QbCleanup(_PluginBase):
                 with self._queue_lock:
                     if self._pending.get(key) == pending:
                         self._pending.pop(key)
-            logger.info(f"整理联动 {key[:8]}：{report.error or report.summary()}")
+            if report.error:
+                logger.warning(f"【{'需核对' if report.submitted else '未确认删除'}】{key[:8]} · {report.error}")
+            else:
+                result = "已移除任务" if report.removed else "已提交，待确认"
+                logger.info(f"【{result}】{key[:8]} · {report.details[0]}")
             self._record(report, notify=cfg.telegram and cfg is self._settings)
 
             return report
 
+    def refresh_status(self):
+        # MP PageRender 请求成功后会重新加载数据页，无需再次读取下载器。
+        return {"success": True, "message": "刷新状态", "data": None}
+
     def get_api(self):
         return [
+            {
+                "path": "/refresh",
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "刷新状态面板",
+                "endpoint": self.refresh_status,
+            },
             {
                 "path": "/run_once",
                 "methods": ["POST"],
@@ -608,6 +633,13 @@ class QbCleanup(_PluginBase):
 
     def _record(self, report, *, notify):
         title = f"{self.plugin_name} · {MODES[report.mode]}"
+        if report.removed and report.mode != "preview":
+            try:
+                totals = self.get_data("removed_totals") or {}
+                totals[report.downloader] = int(totals.get(report.downloader, 0)) + report.removed
+                self.save_data("removed_totals", totals)
+            except Exception:
+                logger.warning("本次已移除任务数未能计入累计统计。")
         try:
             history = self.get_data("runs") or []
             self.save_data("runs", [report.model_dump(), *history[:9]])
@@ -642,7 +674,25 @@ class QbCleanup(_PluginBase):
         return settings_view(names, reports[0] if reports else None, self.plugin_version), defaults
 
     def get_page(self):
-        return history_view(self._settings, self._warning, self._history(), self.__class__.__name__)
+        cfg = self._settings
+        rows = None
+        warning = self._warning
+        if cfg.downloader:
+            try:
+                service = DownloaderHelper().get_service(name=cfg.downloader, type_filter="qbittorrent")
+                if service and service.instance:
+                    rows = list(read_tasks(service.instance))
+            except Exception:
+                logger.debug("读取 qB 状态失败。")
+            if rows is None:
+                warning = "无法读取 qB 状态，请检查下载器连接后刷新。"
+        with self._queue_lock:
+            pending = dict(self._pending) if cfg is self._settings else {}
+        try:
+            removed = (self.get_data("removed_totals") or {}).get(cfg.downloader, 0) if cfg.downloader else "—"
+        except Exception:
+            removed = "—"
+        return history_view(cfg, warning, self._history(), self.__class__.__name__, rows, pending, removed)
 
 
 # Keep styles local to the two host dialogs, including when both are mounted.
@@ -708,7 +758,22 @@ STYLE = """
 .qbc .metrics {display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-bottom:18px}
 .qbc .metric {padding:17px; gap:14px}
 .qbc .metric .v-icon {background:var(--tint); width:40px; height:40px; border-radius:12px}
-.qbc .metric b {font-size:23px; line-height:1.2}
+.qbc .metric b {font-size:24px; line-height:1.2;font-variant-numeric:tabular-nums}
+.qbc .metric:nth-child(2) .v-icon {color:#11ac91;background:#11ac911a}
+.qbc .metric:nth-child(3) .v-icon {color:#df941f;background:#f3a63b20}
+.qbc .metric:nth-child(4) .v-icon {color:#528ce5;background:#528ce51a}
+.qbc .qstatus {padding:15px 17px;margin-bottom:18px}
+.qbc .qhead,.qbc .qlegend,.qbc .qitem,.qbc .qrow {display:flex;align-items:center;gap:8px;min-width:0}
+.qbc .qhead b {font-size:15px;margin-inline-end:auto}
+.qbc .qbar {height:8px;display:flex;gap:2px;background:var(--line);border-radius:8px;overflow:hidden;margin:12px 0 14px}
+.qbc .qlegend {flex-wrap:wrap;gap:10px 22px;margin-bottom:10px}
+.qbc .qitem {font-size:13px;gap:6px}
+.qbc .qitem i {width:8px;height:8px;border-radius:50%}
+.qbc .qitem span {color:var(--muted)}
+.qbc .queue {border-top:1px solid var(--line);margin:14px 0 6px;padding-top:14px}
+.qbc .qrow {padding:6px 0;font-size:13px}
+.qbc .qrow span {white-space:nowrap;text-overflow:ellipsis;overflow:hidden;flex:1}
+.qbc .qrow b {font-variant-numeric:tabular-nums;color:var(--accent)}
 .qbc summary {cursor:pointer; padding:14px 0; display:flex; align-items:center; gap:12px; flex-wrap:wrap; list-style:none}
 .qbc summary::-webkit-details-marker {display:none}
 .qbc details {border-top:1px solid var(--line)}
@@ -987,15 +1052,105 @@ def settings_view(names, latest, version):
     return panel(node("div", "layout", rail, node("div", "", general, rules, alerts), overview))
 
 
-def history_view(cfg, warning, reports, plugin_id):
+def dashboard(rows, pending, removed, plugin_id):
+    counts = [0] * 5
+    names = {}
+    for row in rows or []:
+        state = row.get("state")
+        names[row.get("hash")] = row.get("name")
+        if state in SEEDING:
+            counts[0] += 1
+        elif state in {"downloading", "forcedDL", "stalledDL", "metaDL", "forcedMetaDL"}:
+            counts[1] += 1
+        elif state in {"pausedUP", "pausedDL", "stoppedUP", "stoppedDL"}:
+            counts[2] += 1
+        elif state in {"queuedUP", "queuedDL"}:
+            counts[3] += 1
+        else:
+            counts[4] += 1
+    total = len(rows or [])
+    metrics = [
+        ("database-outline", "当前种子", total if rows is not None else "—"),
+        ("upload-network-outline", "做种中", counts[0] if rows is not None else "—"),
+        ("timer-sand", "等待复查", len(pending)),
+        ("check-circle-outline", "累计已删除", removed),
+    ]
+    cards = node(
+        "div",
+        "metrics",
+        *[
+            node(
+                "div",
+                "box metric",
+                icon(symbol, 21),
+                label(f"{count:,}" if isinstance(count, int) else count, caption),
+            )
+            for symbol, caption, count in metrics
+        ],
+    )
+    refresh = node(
+        "VBtn", text="刷新", size="small", color="#8654e6", variant="text", **{"prepend-icon": "mdi-refresh"}
+    )
+    refresh["events"] = {"click": {"api": f"plugin/{plugin_id}/refresh", "method": "get"}}
+    now = datetime.now().strftime("%H:%M:%S")
+    head = node("div", "qhead", node("b", text="种子状态"), node("span", "hint", text=now), refresh)
+    pieces = []
+    legend = []
+    for title, n, color in zip(
+        ("做种", "下载", "暂停 / 停止", "排队", "其他"),
+        counts,
+        ("#15b69a", "#8271ef", "#9ca4b8", "#f3a63b", "#e57888"),
+    ):
+        if n:
+            pieces.append(node("span", style=f"flex:{n};background:{color}"))
+        legend.append(
+            node(
+                "span",
+                "qitem",
+                node("i", style=f"background:{color}"),
+                node("span", text=title),
+                node("b", text=str(n) if rows is not None else "—"),
+            )
+        )
+    detail = [
+        head,
+        node("div", "qbar", *pieces),
+        node("div", "qlegend", *legend),
+        node("div", "hint", text="累计仅统计此下载器自 v1.3.0 起由插件确认移除的任务。"),
+    ]
+    if pending:
+        detail.append(
+            node(
+                "div",
+                "qhead queue",
+                icon("timer-outline"),
+                node("b", text="即将复查"),
+                node("span", "hint", text="预计执行时间"),
+            )
+        )
+        for key, (_, stamp) in sorted(pending.items(), key=lambda pair: pair[1][1])[:5]:
+            detail.append(
+                node(
+                    "div",
+                    "qrow",
+                    node("span", text=names.get(key) or key[:12]),
+                    node("b", text=datetime.fromtimestamp(stamp + 60).strftime("%H:%M:%S")),
+                )
+            )
+        if len(pending) > 5:
+            detail.append(node("div", "hint", text=f"另有 {len(pending) - 5} 个任务等待复查"))
+    return [cards, node("div", "box qstatus", *detail)]
+
+
+def history_view(cfg, warning, reports, plugin_id, rows, pending, removed):
     status = "定时清理已开启" if cfg.enabled and cfg.downloader else "定时清理已关闭"
     timing = f"{status} · 检查间隔 {cfg.interval} 分钟 · 保留时长 {cfg.minutes} 分钟 · {MODES[cfg.mode]}"
     if cfg.after_transfer:
-        timing = "整理成功后 60 秒 · 仅做种中 · 删除任务和下载文件 · 按时长清理已关闭"
+        timing = "整理监听中 · 成功后 60 秒复查 · 按时长清理已关闭"
     controls = [
         intro(
             "chart-box-outline",
-            "运行概况",
+            "qBittorrent 概况",
             f"{cfg.downloader or '未选择下载器'} · {timing}",
         )
     ]
@@ -1046,36 +1201,12 @@ def history_view(cfg, warning, reports, plugin_id):
     else:
         controls.append(node("VBtn", text="立即运行一次", disabled=True, variant="tonal"))
     content = [node("div", "titlebar", *controls)]
-    if cfg.after_transfer:
-        content.append(
-            node(
-                "div",
-                "notice",
-                text="新任务自动监听。预览和手动执行也会按 MP 整理历史补查旧任务，不按做种时长删除。",
-            )
-        )
+    content.extend(dashboard(rows, pending, removed, plugin_id))
     if warning:
         content.append(node("div", "notice danger", text=warning))
     if not reports:
-        content.append(node("div", "notice", text="暂无运行记录。选择下载器并保存后，即可预览候选任务。"))
+        content.append(node("div", "notice", text="暂无运行记录。预览不会删除任务或文件。"))
         return panel(*content)
-    latest = reports[0]
-    metrics = [
-        ("magnify", "扫描任务", latest.total),
-        ("filter-outline", "符合条件", latest.matched),
-        ("check-circle-outline", "确认移除", latest.removed),
-        ("clock-outline", "待确认", latest.submitted - latest.removed),
-    ]
-    content.append(
-        node(
-            "div",
-            "metrics",
-            *[
-                node("div", "box metric", icon(symbol, 21), label(str(count), caption))
-                for symbol, caption, count in metrics
-            ],
-        )
-    )
     records = []
     for index, report in enumerate(reports):
         rows = [node("div", "entry", text=line) for line in report.details]
