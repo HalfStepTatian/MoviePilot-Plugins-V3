@@ -2,7 +2,7 @@
 
 import re
 import time
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
 from threading import Lock
@@ -119,6 +119,10 @@ class CleanupError(Exception):
     """只向用户展示已脱敏的错误说明。"""
 
 
+class CleanupSkip(CleanupError):
+    """常规跳过仅记入自动联动日志和运行记录。"""
+
+
 def read_tasks(client, ids=None):
     rows, failed = client.get_torrents(ids=ids)
     if failed or rows is None:
@@ -164,16 +168,16 @@ def scan(settings, report, active):
 def seeding_task(rows, key):
     row = next((r for r in rows if r.get("hash") == key), None)
     if row is None:
-        raise CleanupError("当前下载器未找到该哈希，未发起删除。")
+        raise CleanupSkip("当前下载器未找到该哈希，未发起删除。")
     state = row.get("state")
     if row.get("progress") != 1 or row.get("amount_left") != 0:
-        raise CleanupError(
+        raise CleanupSkip(
             f"尚未完成 · {state} · 进度 {row.get('progress')} · 剩余 {row.get('amount_left')} 字节。"
         )
     if state not in TRANSFER_STATES:
-        raise CleanupError(f"当前未做种 · qB 状态 {state}，跳过。")
+        raise CleanupSkip(f"当前未做种 · qB 状态 {state}，跳过。")
     if row.get("added_on", 0) <= 0:
-        raise CleanupError("缺少有效添加时间。")
+        raise CleanupSkip("缺少有效添加时间。")
     return row
 
 
@@ -287,7 +291,7 @@ def delete_batch(service, report, targets, active):
         return
     before = qb_free(client) if with_files and not report.disks else report.free_before
     if not active():
-        raise CleanupError("配置或整理事件已变更，取消本批删除。")
+        raise CleanupSkip("配置或整理事件已变更，取消本批删除。")
     try:
         if not client.delete_torrents(delete_file=with_files, ids=ids):
             raise CleanupError("删除请求失败，请核对 qB 任务及下载文件。")
@@ -330,7 +334,7 @@ def check_shared_path(row, rows):
             continue
         path = other.get("content_path")
         if path and (Path(path).is_relative_to(root) or Path(root).is_relative_to(path)):
-            raise CleanupError("其他任务共用下载内容，跳过。")
+            raise CleanupSkip("其他任务共用下载内容，跳过。")
 
 
 def history_ready(history, row, downloader):
@@ -361,7 +365,7 @@ class QbCleanup(_PluginBase):
     plugin_name = "自用qb删种"
     plugin_desc = "整理成功后延迟清理 qB 任务和下载文件，通过 qB API 读取磁盘空间并通过 MP 通知。"
     plugin_icon = "Qbittorrent_A.png"
-    plugin_version = "1.4.4"
+    plugin_version = "1.4.5"
     plugin_author = "HalfStepTatian"
     author_url = "https://github.com/HalfStepTatian"
     plugin_config_prefix = "qbcleanup_"
@@ -376,6 +380,7 @@ class QbCleanup(_PluginBase):
         self._pending = {}
         self._blocked = set()
         self._space_jobs = {}
+        self._notified_runs = deque(maxlen=256)
         self._settings = Settings()
         self._warning = ""
 
@@ -536,6 +541,7 @@ class QbCleanup(_PluginBase):
                 manual=manual,
                 minutes=0,
             )
+            skipped = False
             try:
                 service = DownloaderHelper().get_service(name=cfg.downloader, type_filter="qbittorrent")
                 if not service or not service.instance:
@@ -548,16 +554,16 @@ class QbCleanup(_PluginBase):
                 row = seeding_task(rows, key)
                 report.details = [describe(row, int(time.time()))]
                 if row["added_on"] >= pending[1]:
-                    raise CleanupError("任务添加时间过晚，可能已重新添加。")
+                    raise CleanupSkip("任务添加时间过晚，可能已重新添加。")
                 check_shared_path(row, rows)
                 # MP 按文件发送事件。同一种子尚有未完成或失败的整理任务时不删除。
                 if TransferPendingOper().has_torrent_tasks(download_hash=key, downloader=cfg.downloader):
-                    raise CleanupError("MP 仍有整理中或失败的任务，取消删除。")
+                    raise CleanupSkip("MP 仍有整理中或失败的任务，取消删除。")
                 current = seeding_task(read_tasks(client, [key]), key)
                 if any(
                     current.get(field) != row.get(field) for field in ("added_on", "content_path", "save_path")
                 ):
-                    raise CleanupError("任务信息发生变化。")
+                    raise CleanupSkip("任务信息发生变化。")
                 with self._queue_lock:
                     if self._settings is not cfg or self._pending.get(key) != pending:
                         return
@@ -570,6 +576,10 @@ class QbCleanup(_PluginBase):
 
                 report.details.clear()
                 delete_batch(service, report, [current], active)
+                skipped = not report.submitted
+            except CleanupSkip as error:
+                skipped = True
+                report.error = str(error)
             except CleanupError as error:
                 report.error = str(error)
             except Exception as error:
@@ -582,7 +592,7 @@ class QbCleanup(_PluginBase):
                 logger.warning(f"【{'需核对' if report.submitted else '未执行删除'}】{key[:8]} · {report.error}")
             else:
                 logger.info(f"【回查完成】{key[:8]} · {report.summary()}")
-            self._record(report, notify=cfg.telegram and cfg is self._settings)
+            self._record(report, notify=cfg.telegram and cfg is self._settings and (manual or not skipped))
 
             return report
 
@@ -898,9 +908,17 @@ class QbCleanup(_PluginBase):
             self._notify(report)
 
     def _notify(self, report):
+        # 空间刷新与即时回退共用一次执行的 ID，不能按通知正文去重，否则会吞掉不同种子的通知。
+        if report.space_id:
+            with self._queue_lock:
+                if report.space_id in self._notified_runs:
+                    logger.debug(f"已忽略重复通知 · {report.space_id}")
+                    return
+                self._notified_runs.append(report.space_id)
         try:
             title, text = notification(self.plugin_name, report)
             self.post_message(mtype=MessageType.Plugin, title=title, text=text)
+            logger.info(f"【已提交通知】{report.space_id or report.when} · {title} · 移除 {report.removed} 项")
         except Exception as exc:
             logger.warning(f"自用qb删种：MP 通知失败（{type(exc).__name__}）。")
 
@@ -1278,7 +1296,11 @@ def settings_view(names, latest, version):
             ),
             node("div", "pair", label("报告内容", "下载器、清理方式、扫描与命中数量，以及最多 20 条任务明细。")),
         ),
-        node("div", "notice", text="接收人和代理沿用 MP 通知设置。手动预览只更新运行记录。"),
+        node(
+            "div",
+            "notice",
+            text="自动联动跳过的任务只记日志和运行记录。删除结果与接口故障仍会通知，手动预览不推送。",
+        ),
         show="model.section === 'alerts'",
     )
     overview = node(
